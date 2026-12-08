@@ -40,7 +40,7 @@ app.post("/api/update-wallet", async (req, res) => {
     return res.status(400).send("अवैध माहिती.");
   }
 
-  const platformFeePercent = 5;
+  const platformFeePercent = 2;
   const razorpayFeePercent = 2;
 
   const platformFee = numericAmount * (platformFeePercent / 100);
