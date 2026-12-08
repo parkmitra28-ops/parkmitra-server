@@ -1,7 +1,10 @@
 const express = require("express");
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const serviceAccount = require("./serviceAccountKey.json");
+const fs = require("fs");
+const serviceAccount = fs.existsSync("/etc/secrets/serviceAccountKey.json")
+  ? require("/etc/secrets/serviceAccountKey.json")
+  : require("./serviceAccountKey.json");
 
 initializeApp({
   credential: cert(serviceAccount),
@@ -11,7 +14,7 @@ const db = getFirestore();
 const app = express();
 app.use(express.json());
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 app.get("/", (req, res) => {
   res.send("ParkMitra server is running!");
