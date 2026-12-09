@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const Razorpay = require("razorpay");
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
@@ -14,7 +15,15 @@ initializeApp({
 
 const db = getFirestore();
 const app = express();
-app.use(express.json());
+
+// Webhook signature व्हेरिफाय करण्यासाठी raw body लागते, म्हणून verify वापरले आहे
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 const PORT = process.env.PORT || 3000;
 
@@ -28,6 +37,25 @@ const razorpay =
 
 function roundTwo(num) {
   return Number(Number(num).toFixed(2));
+}
+
+function calculateBreakdown(baseAmount) {
+  const platformFeePercent = 2;
+  const razorpayFeePercent = 2;
+
+  const cleanBase = roundTwo(baseAmount);
+  const platformFee = roundTwo(cleanBase * (platformFeePercent / 100));
+  const razorpayFee = roundTwo(cleanBase * (razorpayFeePercent / 100));
+  const totalCustomerCharge = roundTwo(cleanBase + platformFee + razorpayFee);
+
+  return {
+    baseAmount: cleanBase,
+    platformFeePercent,
+    razorpayFeePercent,
+    platformFee,
+    razorpayFee,
+    totalCustomerCharge,
+  };
 }
 
 app.get("/", (req, res) => {
@@ -108,133 +136,180 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 });
 
-// २. पेमेंट यशस्वी झाल्यावर लँड ओनरला मूळ रक्कम देणे (ग्राहक फी भरेल)
-app.post("/api/transfer-to-landowner", async (req, res) => {
-  const { ownerId, paymentId, amount } = req.body;
-  const baseAmount = Number(amount); // मूळ रक्कम (उदा. 100)
-
-  if (!ownerId || !Number.isFinite(baseAmount) || baseAmount <= 0) {
-    return res.status(400).json({ error: "Invalid ownerId or amount." });
+// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब आणि Firestore मध्ये सर्व नोंदी करणे
+async function processBookingPayout({
+  ownerId,
+  paymentId,
+  bookingId,
+  customerId,
+  baseAmount,
+}) {
+  const numericBase = Number(baseAmount);
+  if (!ownerId || !Number.isFinite(numericBase) || numericBase <= 0) {
+    throw new Error("Invalid ownerId or baseAmount.");
   }
 
-  // Duplicate payment credit टाळण्यासाठी तपासणी
-  if (paymentId) {
-    const existingPayout = await db
-      .collection("payouts")
-      .where("paymentId", "==", String(paymentId).trim())
+  const cleanPaymentId = paymentId ? String(paymentId).trim() : null;
+
+  // Duplicate payment टाळण्यासाठी तपासणी
+  if (cleanPaymentId) {
+    const existingTx = await db
+      .collection("transactions")
+      .where("paymentId", "==", cleanPaymentId)
       .limit(1)
       .get();
 
-    if (!existingPayout.empty) {
-      return res.status(200).json({
-        success: true,
+    if (!existingTx.empty) {
+      const existingData = existingTx.docs[0].data();
+      return {
         duplicate: true,
-        message: "Payout already recorded for this paymentId.",
-      });
+        transactionId: existingTx.docs[0].id,
+        ...existingData,
+      };
     }
   }
 
-  // फी ची गणना
-  const platformFeePercent = 2;
-  const razorpayFeePercent = 2;
+  const breakdown = calculateBreakdown(numericBase);
 
-  const platformFee = roundTwo(baseAmount * (platformFeePercent / 100));
-  const razorpayFee = roundTwo(baseAmount * (razorpayFeePercent / 100));
-  const totalCharge = roundTwo(baseAmount + platformFee + razorpayFee); // ग्राहकाकडून घ्यायची एकूण रक्कम (उदा. 104)
+  const bankDoc = await db
+    .collection("landowner_bank_details")
+    .doc(ownerId)
+    .get();
+  const razorpayAccountId = bankDoc.exists
+    ? bankDoc.data().razorpayAccountId
+    : null;
 
-  try {
-    const bankDoc = await db
-      .collection("landowner_bank_details")
-      .doc(ownerId)
-      .get();
-    const razorpayAccountId = bankDoc.exists
-      ? bankDoc.data().razorpayAccountId
-      : null;
+  let mode = "wallet_fallback";
+  let payoutStatus = "credited_to_wallet";
+  let transferId = null;
 
-    if (
-      process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
-      razorpay &&
-      razorpayAccountId &&
-      paymentId
-    ) {
-      // route द्वारे पूर्ण मूळ रक्कम (baseAmount) मालकाला ट्रान्सफर होईल
-      const transfer = await razorpay.payments.transfer(paymentId, {
-        transfers: [
-          {
-            account: razorpayAccountId,
-            amount: Math.round(baseAmount * 100),
-            currency: "INR",
-            notes: {
-              ownerId,
-              purpose: "Park Mitra Slot Payout",
-            },
-            on_hold: 0,
+  if (
+    process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
+    razorpay &&
+    razorpayAccountId &&
+    cleanPaymentId
+  ) {
+    const transfer = await razorpay.payments.transfer(cleanPaymentId, {
+      transfers: [
+        {
+          account: razorpayAccountId,
+          amount: Math.round(breakdown.baseAmount * 100),
+          currency: "INR",
+          notes: {
+            ownerId,
+            bookingId: bookingId || "",
+            purpose: "Park Mitra Slot Payout",
           },
-        ],
-      });
+          on_hold: 0,
+        },
+      ],
+    });
 
-      const payoutRef = await db.collection("payouts").add({
-        ownerId,
-        paymentId: String(paymentId).trim(),
-        razorpayAccountId,
-        grossAmount: roundTwo(totalCharge),
-        platformFee,
-        razorpayFee,
-        netAmount: baseAmount,
-        status: "transferred",
-        transferId: transfer.items?.[0]?.id || null,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
-      return res.status(200).json({
-        success: true,
-        mode: "route_transfer",
-        payoutId: payoutRef.id,
-        totalCharge,
-        platformFee,
-        razorpayFee,
-        payoutAmount: baseAmount,
-      });
-    }
-
-    // Wallet fallback द्वारे मूळ रक्कम मालकाच्या वॉलेटमध्ये जमा होईल
+    mode = "route_transfer";
+    payoutStatus = "transferred";
+    transferId = transfer.items?.[0]?.id || null;
+  } else {
+    // वॉलेट बॅलन्स आणि एकूण कमाई Firestore मध्ये अपडेट करणे
     const walletRef = db.collection("wallets").doc(ownerId);
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
-      const currentBalance = walletDoc.exists
-        ? Number(walletDoc.data().balance || 0)
-        : 0;
+      const data = walletDoc.exists ? walletDoc.data() : {};
+      const currentBalance = Number(data.balance || 0);
+      const currentTotalEarned = Number(data.totalEarned || 0);
+
       transaction.set(
         walletRef,
         {
           uid: ownerId,
-          balance: roundTwo(currentBalance + baseAmount),
-          lastPaymentId: paymentId ? String(paymentId).trim() : null,
+          balance: roundTwo(currentBalance + breakdown.baseAmount),
+          totalEarned: roundTwo(currentTotalEarned + breakdown.baseAmount),
+          lastPaymentId: cleanPaymentId,
+          lastCreditedAmount: breakdown.baseAmount,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
     });
+  }
 
-    const payoutRef = await db.collection("payouts").add({
+  // १. पूर्ण व्यवहार (Transaction) ची नोंद - ग्राहकाकडून घेतलेली रक्कम व सर्व फी
+  const txRef = await db.collection("transactions").add({
+    ownerId,
+    customerId: customerId || null,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    transferId,
+    mode,
+    status: "completed",
+    baseAmount: breakdown.baseAmount,
+    platformFeePercent: breakdown.platformFeePercent,
+    platformFee: breakdown.platformFee,
+    razorpayFeePercent: breakdown.razorpayFeePercent,
+    razorpayFee: breakdown.razorpayFee,
+    totalCustomerCharge: breakdown.totalCustomerCharge,
+    landownerShare: breakdown.baseAmount,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  // २. लँड ओनरच्या पेआउटची नोंद
+  const payoutRef = await db.collection("payouts").add({
+    ownerId,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    razorpayAccountId: razorpayAccountId || null,
+    transferId,
+    grossAmount: breakdown.totalCustomerCharge,
+    platformFee: breakdown.platformFee,
+    razorpayFee: breakdown.razorpayFee,
+    netAmount: breakdown.baseAmount,
+    status: payoutStatus,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  // ३. प्लॅटफॉर्म फी आणि रेझरपे फीची स्वतंत्र नोंद
+  const feeRef = await db.collection("platform_fees").add({
+    ownerId,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    baseAmount: breakdown.baseAmount,
+    platformFee: breakdown.platformFee,
+    razorpayFee: breakdown.razorpayFee,
+    totalFees: roundTwo(breakdown.platformFee + breakdown.razorpayFee),
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    duplicate: false,
+    mode,
+    transactionId: txRef.id,
+    payoutId: payoutRef.id,
+    feeRecordId: feeRef.id,
+    ...breakdown,
+    payoutAmount: breakdown.baseAmount,
+  };
+}
+
+// २. पेमेंट यशस्वी झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
+app.post("/api/transfer-to-landowner", async (req, res) => {
+  const { ownerId, paymentId, amount, bookingId, customerId } = req.body;
+  const baseAmount = Number(amount);
+
+  if (!ownerId || !Number.isFinite(baseAmount) || baseAmount <= 0) {
+    return res.status(400).json({ error: "Invalid ownerId or amount." });
+  }
+
+  try {
+    const result = await processBookingPayout({
       ownerId,
-      paymentId: paymentId ? String(paymentId).trim() : null,
-      grossAmount: roundTwo(totalCharge),
-      platformFee,
-      razorpayFee,
-      netAmount: baseAmount,
-      status: "credited_to_wallet",
-      createdAt: FieldValue.serverTimestamp(),
+      paymentId,
+      bookingId,
+      customerId,
+      baseAmount,
     });
 
     return res.status(200).json({
       success: true,
-      mode: "wallet_fallback",
-      payoutId: payoutRef.id,
-      totalCharge,
-      platformFee,
-      razorpayFee,
-      payoutAmount: baseAmount,
+      ...result,
     });
   } catch (error) {
     console.error("Transfer Error:", error);
@@ -242,7 +317,60 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
   }
 });
 
-// ३. लँडओनरला थेट पैसे दिल्यावर त्याची नोंद करणे व वॉलेट बॅलन्स अद्ययावत करणे
+// ३. Razorpay Webhook Endpoint (पेमेंट झाल्यावर आपोआप चालण्यासाठी)
+app.post("/api/razorpay-webhook", async (req, res) => {
+  try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    const signature = req.headers["x-razorpay-signature"];
+
+    if (webhookSecret) {
+      if (!signature || !req.rawBody) {
+        return res.status(400).json({ error: "Missing webhook signature." });
+      }
+      const expectedSignature = crypto
+        .createHmac("sha256", webhookSecret)
+        .update(req.rawBody)
+        .digest("hex");
+
+      if (expectedSignature !== signature) {
+        return res.status(400).json({ error: "Invalid webhook signature." });
+      }
+    }
+
+    const event = req.body?.event;
+    if (event === "payment.captured" || event === "order.paid") {
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const notes = paymentEntity?.notes || {};
+
+      const ownerId = notes.ownerId;
+      const bookingId = notes.bookingId || null;
+      const customerId = notes.customerId || null;
+      // notes मध्ये baseAmount दिला असेल तर तो घ्या, अन्यथा पैसे रुपयांमध्ये रूपांतरित करा
+      const baseAmount = notes.baseAmount
+        ? Number(notes.baseAmount)
+        : paymentEntity?.amount
+          ? Number(paymentEntity.amount) / 100
+          : 0;
+
+      if (ownerId && baseAmount > 0) {
+        await processBookingPayout({
+          ownerId,
+          paymentId: paymentEntity.id,
+          bookingId,
+          customerId,
+          baseAmount,
+        });
+      }
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Webhook Error:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ४. लँड ओनरला थेट पैसे दिल्यावर त्याची नोंद करणे व वॉलेट बॅलन्स अद्ययावत करणे
 app.post("/api/record-manual-settlement", async (req, res) => {
   const { ownerId, amount, utrOrRefId, notes } = req.body;
   const numericAmount = Number(amount);
