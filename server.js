@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const Razorpay = require("razorpay");
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
@@ -14,11 +15,17 @@ initializeApp({
 
 const db = getFirestore();
 const app = express();
-app.use(express.json());
+
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 
 const PORT = process.env.PORT || 3000;
 
-// Render Environment Variables मधून Razorpay सुरक्षितपणे लोड करा
 const razorpay =
   process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
     ? new Razorpay({
@@ -27,47 +34,35 @@ const razorpay =
       })
     : null;
 
+function roundTwo(num) {
+  return Number(Number(num).toFixed(2));
+}
+
+function calculateBreakdown(baseAmount) {
+  const platformFeePercent = 2;
+  const razorpayFeePercent = 2;
+
+  const cleanBase = roundTwo(baseAmount);
+  const platformFee = roundTwo(cleanBase * (platformFeePercent / 100));
+  const razorpayFee = roundTwo(cleanBase * (razorpayFeePercent / 100));
+  const totalCustomerCharge = roundTwo(cleanBase + platformFee + razorpayFee);
+
+  return {
+    baseAmount: cleanBase,
+    platformFeePercent,
+    razorpayFeePercent,
+    platformFee,
+    razorpayFee,
+    totalCustomerCharge,
+    landownerPayable: cleanBase,
+  };
+}
+
 app.get("/", (req, res) => {
   res.send("ParkMitra server is running!");
 });
 
-// जुना वॉलेट अपडेट रौट (तसाच सुरक्षित ठेवला आहे)
-app.post("/api/update-wallet", async (req, res) => {
-  const { ownerId, amount } = req.body;
-  const numericAmount = Number(amount);
-
-  if (!ownerId || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-    return res.status(400).send("अवैध माहिती.");
-  }
-
-  const platformFeePercent = 2;
-  const razorpayFeePercent = 2;
-
-  const platformFee = numericAmount * (platformFeePercent / 100);
-  const razorpayFee = numericAmount * (razorpayFeePercent / 100);
-  const netAmount = numericAmount - platformFee - razorpayFee;
-
-  try {
-    const walletRef = db.collection("wallets").doc(ownerId);
-    await db.runTransaction(async (transaction) => {
-      const walletDoc = await transaction.get(walletRef);
-      const currentBalance = walletDoc.exists ? walletDoc.data().balance : 0;
-      transaction.set(
-        walletRef,
-        {
-          balance: currentBalance + netAmount,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    });
-    res.status(200).send("यशस्वी.");
-  } catch (error) {
-    res.status(500).send("त्रुटी: " + error.message);
-  }
-});
-
-// १. लँड ओनरचे बँक खाते Firestore आणि Razorpay Route वर नोंदवणे
+// १. लँड ओनरचे बँक डिटेल्स व रेझरपे लिंक अकाऊंट Firestore मध्ये सेव्ह करणे
 app.post("/api/register-landowner-bank", async (req, res) => {
   const { uid, name, email, phone, accountNumber, ifscCode, panNumber, upiId } =
     req.body;
@@ -79,24 +74,28 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   try {
     const bankRef = db.collection("landowner_bank_details").doc(uid);
 
-    // Firestore मध्ये बँक डिटेल्स सेव्ह/अपडेट करा
     await bankRef.set(
       {
         uid,
         accountHolderName: name,
         email: email || "",
-        accountNumber,
-        ifscCode: ifscCode.toUpperCase(),
-        panNumber: panNumber ? panNumber.toUpperCase() : "",
-        upiId: upiId || "",
+        phone: phone || "",
+        accountNumber: String(accountNumber).trim(),
+        ifscCode: String(ifscCode).trim().toUpperCase(),
+        panNumber: panNumber ? String(panNumber).trim().toUpperCase() : "",
+        upiId: upiId ? String(upiId).trim().toLowerCase() : "",
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
 
-    // Razorpay Keys उपलब्ध असल्यास Linked Account तयार करा
     let razorpayAccountId = null;
-    if (razorpay && email && panNumber) {
+    if (
+      process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
+      razorpay &&
+      email &&
+      panNumber
+    ) {
       try {
         const linkedAccount = await razorpay.accounts.create({
           email,
@@ -110,7 +109,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
             subcategory: "parking_lot",
           },
           legal_info: {
-            pan: panNumber.toUpperCase(),
+            pan: String(panNumber).trim().toUpperCase(),
           },
         });
         razorpayAccountId = linkedAccount.id;
@@ -129,7 +128,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
       razorpayAccountId,
       message: razorpayAccountId
         ? "Bank & Razorpay Linked Account saved."
-        : "Bank details saved to Firestore (Razorpay Route pending).",
+        : "Bank details saved to Firestore.",
     });
   } catch (error) {
     console.error("Register Bank Error:", error);
@@ -137,41 +136,68 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 });
 
-// २. पेमेंट यशस्वी झाल्यावर लँड ओनरला पैसे ट्रान्सफर करणे
-app.post("/api/transfer-to-landowner", async (req, res) => {
-  const { ownerId, paymentId, amount } = req.body;
-  const numericAmount = Number(amount);
-
-  if (!ownerId || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-    return res.status(400).json({ error: "Invalid ownerId or amount." });
+// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब आणि Firestore मध्ये सर्व नोंदी करणे
+async function processBookingPayout({
+  ownerId,
+  paymentId,
+  bookingId,
+  customerId,
+  baseAmount,
+}) {
+  const numericBase = Number(baseAmount);
+  if (!ownerId || !Number.isFinite(numericBase) || numericBase <= 0) {
+    throw new Error("Invalid ownerId or baseAmount.");
   }
 
-  const platformFeePercent = 5;
-  const razorpayFeePercent = 2;
-  const netAmount =
-    numericAmount -
-    numericAmount * (platformFeePercent / 100) -
-    numericAmount * (razorpayFeePercent / 100);
+  const cleanPaymentId = paymentId ? String(paymentId).trim() : null;
 
-  try {
-    const bankDoc = await db
-      .collection("landowner_bank_details")
-      .doc(ownerId)
+  if (cleanPaymentId) {
+    const existingTx = await db
+      .collection("transactions")
+      .where("paymentId", "==", cleanPaymentId)
+      .limit(1)
       .get();
-    const razorpayAccountId = bankDoc.exists
-      ? bankDoc.data().razorpayAccountId
-      : null;
 
-    // जर Razorpay Route आणि Linked Account तयार असेल, तर थेट बँकेत ट्रान्सफर करा
-    if (razorpay && razorpayAccountId && paymentId) {
-      const transfer = await razorpay.payments.transfer(paymentId, {
+    if (!existingTx.empty) {
+      const existingData = existingTx.docs[0].data();
+      return {
+        duplicate: true,
+        transactionId: existingTx.docs[0].id,
+        ...existingData,
+      };
+    }
+  }
+
+  const breakdown = calculateBreakdown(numericBase);
+
+  const bankDoc = await db
+    .collection("landowner_bank_details")
+    .doc(ownerId)
+    .get();
+  const razorpayAccountId = bankDoc.exists
+    ? bankDoc.data().razorpayAccountId
+    : null;
+
+  let mode = "wallet_fallback";
+  let payoutStatus = "credited_to_wallet";
+  let transferId = null;
+
+  if (
+    process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
+    razorpay &&
+    razorpayAccountId &&
+    cleanPaymentId
+  ) {
+    try {
+      const transfer = await razorpay.payments.transfer(cleanPaymentId, {
         transfers: [
           {
             account: razorpayAccountId,
-            amount: Math.round(netAmount * 100), // रक्कम पैशांत (paise)
+            amount: Math.round(breakdown.baseAmount * 100),
             currency: "INR",
             notes: {
               ownerId,
+              bookingId: bookingId || "",
               purpose: "Park Mitra Slot Payout",
             },
             on_hold: 0,
@@ -179,43 +205,253 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
         ],
       });
 
-      await db.collection("payouts").add({
-        ownerId,
-        paymentId,
-        razorpayAccountId,
-        grossAmount: numericAmount,
-        netAmount,
-        status: "transferred",
-        transferId: transfer.items?.[0]?.id || null,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
-      return res.status(200).json({ success: true, mode: "route_transfer", netAmount });
+      mode = "route_transfer";
+      payoutStatus = "transferred";
+      transferId = transfer.items?.[0]?.id || null;
+    } catch (routeErr) {
+      console.warn("Razorpay transfer failed, defaulting to wallet:", routeErr.message);
     }
+  }
 
-    // अन्यथा तात्पुरते wallets मध्ये जमा करा (जेणेकरून हिशोब चुकणार नाही)
+  if (mode === "wallet_fallback") {
     const walletRef = db.collection("wallets").doc(ownerId);
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
-      const currentBalance = walletDoc.exists ? walletDoc.data().balance : 0;
+      const data = walletDoc.exists ? walletDoc.data() : {};
+      const currentBalance = Number(data.balance || 0);
+      const currentTotalEarned = Number(data.totalEarned || 0);
+      const currentTotalSettled = Number(data.totalSettled || 0);
+
       transaction.set(
         walletRef,
         {
-          balance: currentBalance + netAmount,
+          uid: ownerId,
+          balance: roundTwo(currentBalance + breakdown.baseAmount),
+          totalEarned: roundTwo(currentTotalEarned + breakdown.baseAmount),
+          totalSettled: currentTotalSettled,
+          lastPaymentId: cleanPaymentId,
+          lastCreditedAmount: breakdown.baseAmount,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+  }
+
+  // १. पूर्ण व्यवहार (Transaction) ची नोंद
+  const txRef = await db.collection("transactions").add({
+    ownerId,
+    customerId: customerId || null,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    transferId,
+    mode,
+    status: "completed",
+    baseAmount: breakdown.baseAmount,
+    platformFeePercent: breakdown.platformFeePercent,
+    platformFee: breakdown.platformFee,
+    razorpayFeePercent: breakdown.razorpayFeePercent,
+    razorpayFee: breakdown.razorpayFee,
+    totalCustomerCharge: breakdown.totalCustomerCharge,
+    landownerShare: breakdown.baseAmount,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  // २. लँड ओनरच्या पेआउटची नोंद
+  const payoutRef = await db.collection("payouts").add({
+    ownerId,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    razorpayAccountId: razorpayAccountId || null,
+    transferId,
+    grossAmount: breakdown.totalCustomerCharge,
+    platformFee: breakdown.platformFee,
+    razorpayFee: breakdown.razorpayFee,
+    netAmount: breakdown.baseAmount,
+    status: payoutStatus,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  // ३. प्लॅटफॉर्म फी आणि रेझरपे फीची स्वतंत्र नोंद
+  const feeRef = await db.collection("platform_fees").add({
+    ownerId,
+    bookingId: bookingId || null,
+    paymentId: cleanPaymentId,
+    baseAmount: breakdown.baseAmount,
+    platformFee: breakdown.platformFee,
+    razorpayFee: breakdown.razorpayFee,
+    totalFees: roundTwo(breakdown.platformFee + breakdown.razorpayFee),
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    duplicate: false,
+    mode,
+    transactionId: txRef.id,
+    payoutId: payoutRef.id,
+    feeRecordId: feeRef.id,
+    ...breakdown,
+    payoutAmount: breakdown.baseAmount,
+  };
+}
+
+// २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
+app.post("/api/transfer-to-landowner", async (req, res) => {
+  const { ownerId, paymentId, amount, bookingId, customerId } = req.body;
+  const baseAmount = Number(amount);
+
+  if (!ownerId || !Number.isFinite(baseAmount) || baseAmount <= 0) {
+    return res.status(400).json({ error: "Invalid ownerId or amount." });
+  }
+
+  try {
+    const result = await processBookingPayout({
+      ownerId,
+      paymentId,
+      bookingId,
+      customerId,
+      baseAmount,
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Transfer Error:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ३. Razorpay Webhook Endpoint (Corrected path)
+app.post("/api/razorpayWebhook", async (req, res) => {
+  try {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    const signature = req.headers["x-razorpay-signature"];
+
+    if (!webhookSecret) {
+      return res.status(500).json({ error: "Webhook secret not configured." });
+    }
+
+    if (!signature || !req.rawBody) {
+      return res.status(400).json({ error: "Missing webhook signature or raw body." });
+    }
+
+    const expectedSignature = crypto
+      .createHmac("sha256", webhookSecret)
+      .update(req.rawBody)
+      .digest("hex");
+
+    const sigBuf = Buffer.from(signature, "utf8");
+    const expBuf = Buffer.from(expectedSignature, "utf8");
+
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(400).json({ error: "Invalid webhook signature." });
+    }
+
+    const event = req.body?.event;
+    if (event === "payment.captured" || event === "order.paid") {
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const notes = paymentEntity?.notes || {};
+
+      const ownerId = notes.ownerId;
+      const bookingId = notes.bookingId || null;
+      const customerId = notes.customerId || null;
+      const baseAmount = notes.baseAmount
+        ? Number(notes.baseAmount)
+        : paymentEntity?.amount
+          ? Number(paymentEntity.amount) / 100
+          : 0;
+
+      if (ownerId && baseAmount > 0) {
+        await processBookingPayout({
+          ownerId,
+          paymentId: paymentEntity.id,
+          bookingId,
+          customerId,
+          baseAmount,
+        });
+      }
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Webhook Error:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ४. लँड ओनरला थेट पैसे दिल्यावर नोंद करणे (Manual Settlement)
+app.post("/api/record-manual-settlement", async (req, res) => {
+  const { ownerId, amount, utrOrRefId, notes } = req.body;
+  const numericAmount = Number(amount);
+
+  if (
+    !ownerId ||
+    !Number.isFinite(numericAmount) ||
+    numericAmount <= 0 ||
+    !utrOrRefId
+  ) {
+    return res.status(400).json({ error: "Invalid payout details." });
+  }
+
+  const settledAmount = roundTwo(numericAmount);
+
+  try {
+    const walletRef = db.collection("wallets").doc(ownerId);
+    let remainingBalance = 0;
+
+    await db.runTransaction(async (transaction) => {
+      const walletDoc = await transaction.get(walletRef);
+      const currentBalance = walletDoc.exists
+        ? Number(walletDoc.data().balance || 0)
+        : 0;
+      const currentTotalSettled = Number(walletDoc.data()?.totalSettled || 0);
+
+      if (settledAmount > roundTwo(currentBalance)) {
+        throw new Error(
+          `Settlement amount (${settledAmount}) exceeds wallet balance (${roundTwo(currentBalance)}).`
+        );
+      }
+
+      remainingBalance = roundTwo(currentBalance - settledAmount);
+      const nextTotalSettled = roundTwo(currentTotalSettled + settledAmount);
+
+      transaction.set(
+        walletRef,
+        {
+          uid: ownerId,
+          balance: remainingBalance,
+          totalSettled: nextTotalSettled,
+          lastSettledAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
     });
 
+    const payoutRef = await db.collection("payouts").add({
+      ownerId,
+      netAmount: settledAmount,
+      remainingWalletBalance: remainingBalance,
+      status: "settled",
+      utrOrRefId: String(utrOrRefId).trim(),
+      notes: notes || "Manual payout via bank/UPI",
+      settledAt: FieldValue.serverTimestamp(),
+    });
+
     return res.status(200).json({
       success: true,
-      mode: "wallet_fallback",
-      netAmount,
+      message: "Manual settlement recorded.",
+      payoutId: payoutRef.id,
+      remainingBalance,
     });
   } catch (error) {
-    console.error("Transfer Error:", error);
-    return res.status(500).json({ error: error.message });
+    console.error("Manual Settlement Error:", error);
+    const statusCode = error.message.includes("exceeds wallet balance")
+      ? 400
+      : 500;
+    return res.status(statusCode).json({ error: error.message });
   }
 });
 

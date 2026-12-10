@@ -1,12 +1,21 @@
 {
   "name": "parkmitra-server",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Park Mitra Backend Server",
+  "main": "server.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node server.js",
+    "check": "node --check server.js"
   },
-  "keywords": [],
+  "engines": {
+    "node": ">=22.2.0"
+  },
+  "keywords": [
+    "parkmitra",
+    "parking",
+    "firebase",
+    "razorpay"
+  ],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
