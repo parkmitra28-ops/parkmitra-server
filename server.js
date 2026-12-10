@@ -16,6 +16,7 @@ initializeApp({
 const db = getFirestore();
 const app = express();
 
+// Webhook signature व्हेरिफाय करण्यासाठी raw body लागते
 app.use(
   express.json({
     verify: (req, res, buf) => {
@@ -188,32 +189,27 @@ async function processBookingPayout({
     razorpayAccountId &&
     cleanPaymentId
   ) {
-    try {
-      const transfer = await razorpay.payments.transfer(cleanPaymentId, {
-        transfers: [
-          {
-            account: razorpayAccountId,
-            amount: Math.round(breakdown.baseAmount * 100),
-            currency: "INR",
-            notes: {
-              ownerId,
-              bookingId: bookingId || "",
-              purpose: "Park Mitra Slot Payout",
-            },
-            on_hold: 0,
+    const transfer = await razorpay.payments.transfer(cleanPaymentId, {
+      transfers: [
+        {
+          account: razorpayAccountId,
+          amount: Math.round(breakdown.baseAmount * 100),
+          currency: "INR",
+          notes: {
+            ownerId,
+            bookingId: bookingId || "",
+            purpose: "Park Mitra Slot Payout",
           },
-        ],
-      });
+          on_hold: 0,
+        },
+      ],
+    });
 
-      mode = "route_transfer";
-      payoutStatus = "transferred";
-      transferId = transfer.items?.[0]?.id || null;
-    } catch (routeErr) {
-      console.warn("Razorpay transfer failed, defaulting to wallet:", routeErr.message);
-    }
-  }
-
-  if (mode === "wallet_fallback") {
+    mode = "route_transfer";
+    payoutStatus = "transferred";
+    transferId = transfer.items?.[0]?.id || null;
+  } else {
+    // वॉलेट बॅलन्स, एकूण कमाई आणि एकूण दिलेले पेआउट Firestore मध्ये ट्रान्झॅक्शनद्वारे अपडेट करणे
     const walletRef = db.collection("wallets").doc(ownerId);
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
@@ -323,30 +319,24 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
   }
 });
 
-// ३. Razorpay Webhook Endpoint (Corrected path)
-app.post("/api/razorpayWebhook", async (req, res) => {
+// ३. Razorpay Webhook Endpoint
+app.post("/api/razorpay-webhook", async (req, res) => {
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     const signature = req.headers["x-razorpay-signature"];
 
-    if (!webhookSecret) {
-      return res.status(500).json({ error: "Webhook secret not configured." });
-    }
+    if (webhookSecret) {
+      if (!signature || !req.rawBody) {
+        return res.status(400).json({ error: "Missing webhook signature." });
+      }
+      const expectedSignature = crypto
+        .createHmac("sha256", webhookSecret)
+        .update(req.rawBody)
+        .digest("hex");
 
-    if (!signature || !req.rawBody) {
-      return res.status(400).json({ error: "Missing webhook signature or raw body." });
-    }
-
-    const expectedSignature = crypto
-      .createHmac("sha256", webhookSecret)
-      .update(req.rawBody)
-      .digest("hex");
-
-    const sigBuf = Buffer.from(signature, "utf8");
-    const expBuf = Buffer.from(expectedSignature, "utf8");
-
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return res.status(400).json({ error: "Invalid webhook signature." });
+      if (expectedSignature !== signature) {
+        return res.status(400).json({ error: "Invalid webhook signature." });
+      }
     }
 
     const event = req.body?.event;
