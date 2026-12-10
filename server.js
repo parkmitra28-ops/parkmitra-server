@@ -16,7 +16,6 @@ initializeApp({
 const db = getFirestore();
 const app = express();
 
-// Webhook signature व्हेरिफाय करण्यासाठी raw body लागते
 app.use(
   express.json({
     verify: (req, res, buf) => {
@@ -73,7 +72,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 
   try {
-    const bankRef = db.collection("landowner_bank_details").doc(uid);
+    const bankRef = db.collection("Landowner_bank_details").doc(uid);
 
     await bankRef.set(
       {
@@ -172,7 +171,7 @@ async function processBookingPayout({
   const breakdown = calculateBreakdown(numericBase);
 
   const bankDoc = await db
-    .collection("landowner_bank_details")
+    .collection("Landowner_bank_details")
     .doc(ownerId)
     .get();
   const razorpayAccountId = bankDoc.exists
@@ -189,27 +188,32 @@ async function processBookingPayout({
     razorpayAccountId &&
     cleanPaymentId
   ) {
-    const transfer = await razorpay.payments.transfer(cleanPaymentId, {
-      transfers: [
-        {
-          account: razorpayAccountId,
-          amount: Math.round(breakdown.baseAmount * 100),
-          currency: "INR",
-          notes: {
-            ownerId,
-            bookingId: bookingId || "",
-            purpose: "Park Mitra Slot Payout",
+    try {
+      const transfer = await razorpay.payments.transfer(cleanPaymentId, {
+        transfers: [
+          {
+            account: razorpayAccountId,
+            amount: Math.round(breakdown.baseAmount * 100),
+            currency: "INR",
+            notes: {
+              ownerId,
+              bookingId: bookingId || "",
+              purpose: "Park Mitra Slot Payout",
+            },
+            on_hold: 0,
           },
-          on_hold: 0,
-        },
-      ],
-    });
+        ],
+      });
 
-    mode = "route_transfer";
-    payoutStatus = "transferred";
-    transferId = transfer.items?.[0]?.id || null;
-  } else {
-    // वॉलेट बॅलन्स, एकूण कमाई आणि एकूण दिलेले पेआउट Firestore मध्ये ट्रान्झॅक्शनद्वारे अपडेट करणे
+      mode = "route_transfer";
+      payoutStatus = "transferred";
+      transferId = transfer.items?.[0]?.id || null;
+    } catch (routeErr) {
+      console.warn("Razorpay transfer failed, defaulting to wallet:", routeErr.message);
+    }
+  }
+
+  if (mode === "wallet_fallback") {
     const walletRef = db.collection("wallets").doc(ownerId);
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
@@ -321,6 +325,9 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
 
 // ३. Razorpay Webhook Endpoint
 app.post("/api/razorpay-webhook", async (req, res) => {
+  console.log("Raw Body received:", req.rawBody ? req.rawBody.toString() : "empty");
+  console.log("Headers received:", JSON.stringify(req.headers));
+
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     const signature = req.headers["x-razorpay-signature"];
@@ -335,14 +342,20 @@ app.post("/api/razorpay-webhook", async (req, res) => {
         .digest("hex");
 
       if (expectedSignature !== signature) {
+        console.error("Signature mismatch. Expected:", expectedSignature, "Got:", signature);
         return res.status(400).json({ error: "Invalid webhook signature." });
       }
     }
 
     const event = req.body?.event;
+    console.log("Webhook event received:", event);
+
     if (event === "payment.captured" || event === "order.paid") {
       const paymentEntity = req.body?.payload?.payment?.entity;
       const notes = paymentEntity?.notes || {};
+
+      console.log("Payment Entity:", JSON.stringify(paymentEntity));
+      console.log("Notes received:", JSON.stringify(notes));
 
       const ownerId = notes.ownerId;
       const bookingId = notes.bookingId || null;
@@ -353,6 +366,8 @@ app.post("/api/razorpay-webhook", async (req, res) => {
           ? Number(paymentEntity.amount) / 100
           : 0;
 
+      console.log("Extracted data:", { ownerId, bookingId, customerId, baseAmount });
+
       if (ownerId && baseAmount > 0) {
         await processBookingPayout({
           ownerId,
@@ -361,6 +376,8 @@ app.post("/api/razorpay-webhook", async (req, res) => {
           customerId,
           baseAmount,
         });
+      } else {
+        console.warn("Skipping payout processing: missing ownerId or 0 baseAmount");
       }
     }
 
