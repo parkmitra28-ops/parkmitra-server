@@ -16,7 +16,7 @@ initializeApp({
 const db = getFirestore();
 const app = express();
 
-// Webhook signature व्हेरिफाय करण्यासाठी raw body लागते, म्हणून verify वापरले आहे
+// Webhook signature व्हेरिफाय करण्यासाठी raw body लागते
 app.use(
   express.json({
     verify: (req, res, buf) => {
@@ -55,6 +55,7 @@ function calculateBreakdown(baseAmount) {
     platformFee,
     razorpayFee,
     totalCustomerCharge,
+    landownerPayable: cleanBase,
   };
 }
 
@@ -62,7 +63,7 @@ app.get("/", (req, res) => {
   res.send("ParkMitra server is running!");
 });
 
-// १. लँड ओनरचे बँक डिटेल्स Firestore मध्ये सेव्ह करणे
+// १. लँड ओनरचे बँक डिटेल्स व रेझरपे लिंक अकाऊंट Firestore मध्ये सेव्ह करणे
 app.post("/api/register-landowner-bank", async (req, res) => {
   const { uid, name, email, phone, accountNumber, ifscCode, panNumber, upiId } =
     req.body;
@@ -128,7 +129,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
       razorpayAccountId,
       message: razorpayAccountId
         ? "Bank & Razorpay Linked Account saved."
-        : "Bank details saved to Firestore (Route disabled; wallet/payout flow active).",
+        : "Bank details saved to Firestore.",
     });
   } catch (error) {
     console.error("Register Bank Error:", error);
@@ -151,7 +152,6 @@ async function processBookingPayout({
 
   const cleanPaymentId = paymentId ? String(paymentId).trim() : null;
 
-  // Duplicate payment टाळण्यासाठी तपासणी
   if (cleanPaymentId) {
     const existingTx = await db
       .collection("transactions")
@@ -209,13 +209,14 @@ async function processBookingPayout({
     payoutStatus = "transferred";
     transferId = transfer.items?.[0]?.id || null;
   } else {
-    // वॉलेट बॅलन्स आणि एकूण कमाई Firestore मध्ये अपडेट करणे
+    // वॉलेट बॅलन्स, एकूण कमाई आणि एकूण दिलेले पेआउट Firestore मध्ये ट्रान्झॅक्शनद्वारे अपडेट करणे
     const walletRef = db.collection("wallets").doc(ownerId);
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
       const data = walletDoc.exists ? walletDoc.data() : {};
       const currentBalance = Number(data.balance || 0);
       const currentTotalEarned = Number(data.totalEarned || 0);
+      const currentTotalSettled = Number(data.totalSettled || 0);
 
       transaction.set(
         walletRef,
@@ -223,6 +224,7 @@ async function processBookingPayout({
           uid: ownerId,
           balance: roundTwo(currentBalance + breakdown.baseAmount),
           totalEarned: roundTwo(currentTotalEarned + breakdown.baseAmount),
+          totalSettled: currentTotalSettled,
           lastPaymentId: cleanPaymentId,
           lastCreditedAmount: breakdown.baseAmount,
           updatedAt: FieldValue.serverTimestamp(),
@@ -232,7 +234,7 @@ async function processBookingPayout({
     });
   }
 
-  // १. पूर्ण व्यवहार (Transaction) ची नोंद - ग्राहकाकडून घेतलेली रक्कम व सर्व फी
+  // १. पूर्ण व्यवहार (Transaction) ची नोंद
   const txRef = await db.collection("transactions").add({
     ownerId,
     customerId: customerId || null,
@@ -289,7 +291,7 @@ async function processBookingPayout({
   };
 }
 
-// २. पेमेंट यशस्वी झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
+// २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
 app.post("/api/transfer-to-landowner", async (req, res) => {
   const { ownerId, paymentId, amount, bookingId, customerId } = req.body;
   const baseAmount = Number(amount);
@@ -317,7 +319,7 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
   }
 });
 
-// ३. Razorpay Webhook Endpoint (पेमेंट झाल्यावर आपोआप चालण्यासाठी)
+// ३. Razorpay Webhook Endpoint
 app.post("/api/razorpay-webhook", async (req, res) => {
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -345,7 +347,6 @@ app.post("/api/razorpay-webhook", async (req, res) => {
       const ownerId = notes.ownerId;
       const bookingId = notes.bookingId || null;
       const customerId = notes.customerId || null;
-      // notes मध्ये baseAmount दिला असेल तर तो घ्या, अन्यथा पैसे रुपयांमध्ये रूपांतरित करा
       const baseAmount = notes.baseAmount
         ? Number(notes.baseAmount)
         : paymentEntity?.amount
@@ -370,7 +371,7 @@ app.post("/api/razorpay-webhook", async (req, res) => {
   }
 });
 
-// ४. लँड ओनरला थेट पैसे दिल्यावर त्याची नोंद करणे व वॉलेट बॅलन्स अद्ययावत करणे
+// ४. लँड ओनरला थेट पैसे दिल्यावर नोंद करणे (Manual Settlement)
 app.post("/api/record-manual-settlement", async (req, res) => {
   const { ownerId, amount, utrOrRefId, notes } = req.body;
   const numericAmount = Number(amount);
@@ -395,6 +396,7 @@ app.post("/api/record-manual-settlement", async (req, res) => {
       const currentBalance = walletDoc.exists
         ? Number(walletDoc.data().balance || 0)
         : 0;
+      const currentTotalSettled = Number(walletDoc.data()?.totalSettled || 0);
 
       if (settledAmount > roundTwo(currentBalance)) {
         throw new Error(
@@ -403,12 +405,14 @@ app.post("/api/record-manual-settlement", async (req, res) => {
       }
 
       remainingBalance = roundTwo(currentBalance - settledAmount);
+      const nextTotalSettled = roundTwo(currentTotalSettled + settledAmount);
 
       transaction.set(
         walletRef,
         {
           uid: ownerId,
           balance: remainingBalance,
+          totalSettled: nextTotalSettled,
           lastSettledAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         },
