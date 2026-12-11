@@ -38,14 +38,21 @@ function roundTwo(num) {
   return Number(Number(num).toFixed(2));
 }
 
-function calculateBreakdown(baseAmount) {
+// १०० पॉईंट्स = ₹१. लँड ओनरची मूळ रक्कम (baseAmount) कधीही कमी होणार नाही.
+function calculateBreakdown(baseAmount, pointsUsed = 0) {
   const platformFeePercent = 2;
   const razorpayFeePercent = 2;
 
   const cleanBase = roundTwo(baseAmount);
   const platformFee = roundTwo(cleanBase * (platformFeePercent / 100));
   const razorpayFee = roundTwo(cleanBase * (razorpayFeePercent / 100));
-  const totalCustomerCharge = roundTwo(cleanBase + platformFee + razorpayFee);
+  const rawCustomerCharge = roundTwo(cleanBase + platformFee + razorpayFee);
+
+  const safePoints = Math.max(0, Math.floor(Number(pointsUsed) || 0));
+  const pointsDiscount = roundTwo(safePoints / 100);
+  const finalCustomerCharge = roundTwo(
+    Math.max(0, rawCustomerCharge - pointsDiscount)
+  );
 
   return {
     baseAmount: cleanBase,
@@ -53,7 +60,10 @@ function calculateBreakdown(baseAmount) {
     razorpayFeePercent,
     platformFee,
     razorpayFee,
-    totalCustomerCharge,
+    rawCustomerCharge,
+    pointsUsed: safePoints,
+    pointsDiscount,
+    totalCustomerCharge: finalCustomerCharge,
     landownerPayable: cleanBase,
   };
 }
@@ -72,7 +82,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 
   try {
-    const bankRef = db.collection("Landowner_bank_details").doc(uid);
+    const bankRef = db.collection("landowner_bank_details").doc(uid);
 
     await bankRef.set(
       {
@@ -136,13 +146,14 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 });
 
-// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब आणि Firestore मध्ये सर्व नोंदी करणे
+// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब, पॉईंट्स कपात आणि Firestore मध्ये सर्व नोंदी करणे
 async function processBookingPayout({
   ownerId,
   paymentId,
   bookingId,
   customerId,
   baseAmount,
+  pointsUsed = 0,
 }) {
   const numericBase = Number(baseAmount);
   if (!ownerId || !Number.isFinite(numericBase) || numericBase <= 0) {
@@ -168,10 +179,30 @@ async function processBookingPayout({
     }
   }
 
-  const breakdown = calculateBreakdown(numericBase);
+  const breakdown = calculateBreakdown(numericBase, pointsUsed);
+
+  // ग्राहकाचे रेफरल पॉईंट्स वापरले असल्यास users कलेक्शनमधून वजा करणे
+  if (customerId && breakdown.pointsUsed > 0) {
+    const userRef = db.collection("users").doc(customerId);
+    await db.runTransaction(async (transaction) => {
+      const userDoc = await transaction.get(userRef);
+      if (userDoc.exists) {
+        const currentPoints = Number(userDoc.data()?.points || 0);
+        const updatedPoints = Math.max(0, currentPoints - breakdown.pointsUsed);
+        transaction.set(
+          userRef,
+          {
+            points: updatedPoints,
+            lastPointsRedeemedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    });
+  }
 
   const bankDoc = await db
-    .collection("Landowner_bank_details")
+    .collection("landowner_bank_details")
     .doc(ownerId)
     .get();
   const razorpayAccountId = bankDoc.exists
@@ -209,7 +240,10 @@ async function processBookingPayout({
       payoutStatus = "transferred";
       transferId = transfer.items?.[0]?.id || null;
     } catch (routeErr) {
-      console.warn("Razorpay transfer failed, defaulting to wallet:", routeErr.message);
+      console.warn(
+        "Razorpay transfer failed, defaulting to wallet:",
+        routeErr.message
+      );
     }
   }
 
@@ -238,7 +272,7 @@ async function processBookingPayout({
     });
   }
 
-  // १. पूर्ण व्यवहार (Transaction) ची नोंद
+  // १. पूर्ण व्यवहार (Transaction) ची नोंद (पॉईंट्स डिस्काउंट आणि लँड ओनरचा वाटा स्पष्ट)
   const txRef = await db.collection("transactions").add({
     ownerId,
     customerId: customerId || null,
@@ -252,19 +286,24 @@ async function processBookingPayout({
     platformFee: breakdown.platformFee,
     razorpayFeePercent: breakdown.razorpayFeePercent,
     razorpayFee: breakdown.razorpayFee,
+    rawCustomerCharge: breakdown.rawCustomerCharge,
+    pointsUsed: breakdown.pointsUsed,
+    pointsDiscount: breakdown.pointsDiscount,
     totalCustomerCharge: breakdown.totalCustomerCharge,
     landownerShare: breakdown.baseAmount,
+    platformSubsidyForPoints: breakdown.pointsDiscount,
     createdAt: FieldValue.serverTimestamp(),
   });
 
-  // २. लँड ओनरच्या पेआउटची नोंद
+  // २. लँड ओनरच्या पेआउटची नोंद (नेहमी मूळ रक्कमच netAmount म्हणून राहील)
   const payoutRef = await db.collection("payouts").add({
     ownerId,
     bookingId: bookingId || null,
     paymentId: cleanPaymentId,
     razorpayAccountId: razorpayAccountId || null,
     transferId,
-    grossAmount: breakdown.totalCustomerCharge,
+    grossAmount: breakdown.rawCustomerCharge,
+    pointsDiscount: breakdown.pointsDiscount,
     platformFee: breakdown.platformFee,
     razorpayFee: breakdown.razorpayFee,
     netAmount: breakdown.baseAmount,
@@ -280,6 +319,7 @@ async function processBookingPayout({
     baseAmount: breakdown.baseAmount,
     platformFee: breakdown.platformFee,
     razorpayFee: breakdown.razorpayFee,
+    pointsDiscount: breakdown.pointsDiscount,
     totalFees: roundTwo(breakdown.platformFee + breakdown.razorpayFee),
     createdAt: FieldValue.serverTimestamp(),
   });
@@ -297,7 +337,8 @@ async function processBookingPayout({
 
 // २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
 app.post("/api/transfer-to-landowner", async (req, res) => {
-  const { ownerId, paymentId, amount, bookingId, customerId } = req.body;
+  const { ownerId, paymentId, amount, bookingId, customerId, pointsUsed } =
+    req.body;
   const baseAmount = Number(amount);
 
   if (!ownerId || !Number.isFinite(baseAmount) || baseAmount <= 0) {
@@ -311,6 +352,7 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
       bookingId,
       customerId,
       baseAmount,
+      pointsUsed: Number(pointsUsed) || 0,
     });
 
     return res.status(200).json({
@@ -325,7 +367,10 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
 
 // ३. Razorpay Webhook Endpoint
 app.post("/api/razorpay-webhook", async (req, res) => {
-  console.log("Raw Body received:", req.rawBody ? req.rawBody.toString() : "empty");
+  console.log(
+    "Raw Body received:",
+    req.rawBody ? req.rawBody.toString() : "empty"
+  );
   console.log("Headers received:", JSON.stringify(req.headers));
 
   try {
@@ -342,7 +387,12 @@ app.post("/api/razorpay-webhook", async (req, res) => {
         .digest("hex");
 
       if (expectedSignature !== signature) {
-        console.error("Signature mismatch. Expected:", expectedSignature, "Got:", signature);
+        console.error(
+          "Signature mismatch. Expected:",
+          expectedSignature,
+          "Got:",
+          signature
+        );
         return res.status(400).json({ error: "Invalid webhook signature." });
       }
     }
@@ -360,13 +410,16 @@ app.post("/api/razorpay-webhook", async (req, res) => {
       const ownerId = notes.ownerId;
       const bookingId = notes.bookingId || null;
       const customerId = notes.customerId || null;
-      const baseAmount = notes.baseAmount
-        ? Number(notes.baseAmount)
-        : paymentEntity?.amount
-          ? Number(paymentEntity.amount) / 100
-          : 0;
+      const baseAmount = notes.baseAmount ? Number(notes.baseAmount) : 0;
+      const pointsUsed = notes.pointsUsed ? Number(notes.pointsUsed) : 0;
 
-      console.log("Extracted data:", { ownerId, bookingId, customerId, baseAmount });
+      console.log("Extracted data:", {
+        ownerId,
+        bookingId,
+        customerId,
+        baseAmount,
+        pointsUsed,
+      });
 
       if (ownerId && baseAmount > 0) {
         await processBookingPayout({
@@ -375,9 +428,12 @@ app.post("/api/razorpay-webhook", async (req, res) => {
           bookingId,
           customerId,
           baseAmount,
+          pointsUsed,
         });
       } else {
-        console.warn("Skipping payout processing: missing ownerId or 0 baseAmount");
+        console.warn(
+          "Skipping payout processing: missing ownerId or 0 baseAmount"
+        );
       }
     }
 
