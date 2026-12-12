@@ -517,7 +517,116 @@ app.post("/api/record-manual-settlement", async (req, res) => {
     return res.status(statusCode).json({ error: error.message });
   }
 });
+// ५. बुकिंग रद्द झाल्यावर किंवा गरजेनुसार Razorpay रिफंड करणे
+app.post("/api/refund", async (req, res) => {
+  try {
+    if (!razorpay) {
+      return res.status(500).json({
+        success: false,
+        error: "Razorpay client is not initialized. Check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
+      });
+    }
 
+    const { paymentId, amount, reason, bookingId, ownerId, customerId } = req.body;
+
+    if (!paymentId || typeof paymentId !== "string" || !paymentId.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid paymentId is required.",
+      });
+    }
+
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Valid refund amount greater than 0 is required.",
+      });
+    }
+
+    const cleanPaymentId = paymentId.trim();
+    const refundAmount = roundTwo(numericAmount);
+    const amountInPaise = Math.round(refundAmount * 100);
+
+    // १. Razorpay वर रिफंड कॉल करणे
+    const refund = await razorpay.payments.refund(cleanPaymentId, {
+      amount: amountInPaise,
+      speed: "normal",
+      notes: {
+        reason: reason || "पार्किंग कॅन्सलेशन",
+        bookingId: bookingId || "",
+        ownerId: ownerId || "",
+        customerId: customerId || "",
+      },
+    });
+
+    // २. Firestore मध्ये रिफंड व्यवहाराची नोंद करणे
+    const refundDocRef = await db.collection("refunds").add({
+      refundId: refund.id,
+      paymentId: cleanPaymentId,
+      bookingId: bookingId || null,
+      ownerId: ownerId || null,
+      customerId: customerId || null,
+      amount: refundAmount,
+      amountInPaise,
+      status: refund.status || "processed",
+      reason: reason || "पार्किंग कॅन्सलेशन",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    // ३. बुकिंग डॉक्युमेंट अपडेट करणे (bookingId दिला असल्यास)
+    if (bookingId) {
+      await db
+        .collection("bookings")
+        .doc(String(bookingId))
+        .set(
+          {
+            status: "refunded",
+            refundId: refund.id,
+            refundAmount,
+            refundedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+    }
+
+    // ४. लँड ओनरच्या वॉलेटमधून रक्कम वजा करायची असल्यास (ownerId आणि wallet_fallback मध्ये रक्कम जमा झाली असल्यास)
+    if (ownerId) {
+      const walletRef = db.collection("wallets").doc(String(ownerId));
+      await db.runTransaction(async (transaction) => {
+        const walletDoc = await transaction.get(walletRef);
+        if (walletDoc.exists) {
+          const data = walletDoc.data();
+          const currentBalance = Number(data.balance || 0);
+          const nextBalance = roundTwo(Math.max(0, currentBalance - refundAmount));
+          transaction.set(
+            walletRef,
+            {
+              balance: nextBalance,
+              lastRefundId: refund.id,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "रिफंड यशस्वी झाला",
+      refundRecordId: refundDocRef.id,
+      refund,
+    });
+  } catch (error) {
+    console.error("Refund Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "रिफंड प्रक्रियेत त्रुटी आली",
+      error: error?.error?.description || error.message,
+    });
+  }
+});
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log("Firebase Admin SDK initialized successfully!");
