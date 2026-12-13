@@ -34,8 +34,13 @@ const razorpay =
       })
     : null;
 
-function roundTwo(num) {
-  return Number(Number(num).toFixed(2));
+// १ रुपया = १०० पैसे (पूर्णांकात हिशोब)
+function toPaise(rupees) {
+  return Math.round(Number(rupees) * 100);
+}
+
+function toRupees(paise) {
+  return Number((paise / 100).toFixed(2));
 }
 
 // १०० पॉईंट्स = ₹१. लँड ओनरची मूळ रक्कम (baseAmount) कधीही कमी होणार नाही.
@@ -43,33 +48,38 @@ function calculateBreakdown(baseAmount, pointsUsed = 0) {
   const platformFeePercent = 2;
   const razorpayFeePercent = 2;
 
-  const cleanBase = roundTwo(baseAmount);
-  const platformFee = roundTwo(cleanBase * (platformFeePercent / 100));
-  const razorpayFee = roundTwo(cleanBase * (razorpayFeePercent / 100));
-  const rawCustomerCharge = roundTwo(cleanBase + platformFee + razorpayFee);
+  const basePaise = toPaise(baseAmount);
+  const platformFeePaise = Math.round(basePaise * (platformFeePercent / 100));
+  const razorpayFeePaise = Math.round(basePaise * (razorpayFeePercent / 100));
+  
+  const rawCustomerChargePaise = basePaise + platformFeePaise + razorpayFeePaise;
 
   const safePoints = Math.max(0, Math.floor(Number(pointsUsed) || 0));
-  const pointsDiscount = roundTwo(safePoints / 100);
-  const finalCustomerCharge = roundTwo(
-    Math.max(0, rawCustomerCharge - pointsDiscount)
-  );
+  const pointsDiscountPaise = Math.min(rawCustomerChargePaise, safePoints);
+  const finalCustomerChargePaise = Math.max(0, rawCustomerChargePaise - pointsDiscountPaise);
 
   return {
-    baseAmount: cleanBase,
+    baseAmount: toRupees(basePaise),
     platformFeePercent,
     razorpayFeePercent,
-    platformFee,
-    razorpayFee,
-    rawCustomerCharge,
+    platformFee: toRupees(platformFeePaise),
+    razorpayFee: toRupees(razorpayFeePaise),
+    rawCustomerCharge: toRupees(rawCustomerChargePaise),
     pointsUsed: safePoints,
-    pointsDiscount,
-    totalCustomerCharge: finalCustomerCharge,
-    landownerPayable: cleanBase,
+    pointsDiscount: toRupees(pointsDiscountPaise),
+    totalCustomerCharge: toRupees(finalCustomerChargePaise),
+    landownerPayable: toRupees(basePaise),
+
+    // Internal Paise values for calculation
+    basePaise,
+    platformFeePaise,
+    razorpayFeePaise,
+    finalCustomerChargePaise
   };
 }
 
 app.get("/", (req, res) => {
-  res.send("ParkMitra server is running!");
+  res.send("ParkMitra server is running (Paise Logic Active)!");
 });
 
 // १. लँड ओनरचे बँक डिटेल्स व रेझरपे लिंक अकाऊंट Firestore मध्ये सेव्ह करणे
@@ -146,7 +156,7 @@ app.post("/api/register-landowner-bank", async (req, res) => {
   }
 });
 
-// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब, पॉईंट्स कपात आणि Firestore मध्ये सर्व नोंदी करणे
+// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब (पैशांत), पॉईंट्स कपात आणि Firestore मध्ये सर्व नोंदी
 async function processBookingPayout({
   ownerId,
   paymentId,
@@ -224,7 +234,7 @@ async function processBookingPayout({
         transfers: [
           {
             account: razorpayAccountId,
-            amount: Math.round(breakdown.baseAmount * 100),
+            amount: breakdown.basePaise, // अचूक पैसे पाठवणे
             currency: "INR",
             notes: {
               ownerId,
@@ -252,17 +262,21 @@ async function processBookingPayout({
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
       const data = walletDoc.exists ? walletDoc.data() : {};
-      const currentBalance = Number(data.balance || 0);
-      const currentTotalEarned = Number(data.totalEarned || 0);
-      const currentTotalSettled = Number(data.totalSettled || 0);
+      
+      const currentBalancePaise = toPaise(data.balance || 0);
+      const currentTotalEarnedPaise = toPaise(data.totalEarned || 0);
+      const currentTotalSettledPaise = toPaise(data.totalSettled || 0);
+
+      const newBalance = toRupees(currentBalancePaise + breakdown.basePaise);
+      const newTotalEarned = toRupees(currentTotalEarnedPaise + breakdown.basePaise);
 
       transaction.set(
         walletRef,
         {
           uid: ownerId,
-          balance: roundTwo(currentBalance + breakdown.baseAmount),
-          totalEarned: roundTwo(currentTotalEarned + breakdown.baseAmount),
-          totalSettled: currentTotalSettled,
+          balance: newBalance,
+          totalEarned: newTotalEarned,
+          totalSettled: toRupees(currentTotalSettledPaise),
           lastPaymentId: cleanPaymentId,
           lastCreditedAmount: breakdown.baseAmount,
           updatedAt: FieldValue.serverTimestamp(),
@@ -272,7 +286,7 @@ async function processBookingPayout({
     });
   }
 
-  // १. पूर्ण व्यवहार (Transaction) ची नोंद (पॉईंट्स डिस्काउंट आणि लँड ओनरचा वाटा स्पष्ट)
+  // १. पूर्ण व्यवहार (Transaction) ची नोंद
   const txRef = await db.collection("transactions").add({
     ownerId,
     customerId: customerId || null,
@@ -291,11 +305,10 @@ async function processBookingPayout({
     pointsDiscount: breakdown.pointsDiscount,
     totalCustomerCharge: breakdown.totalCustomerCharge,
     landownerShare: breakdown.baseAmount,
-    platformSubsidyForPoints: breakdown.pointsDiscount,
     createdAt: FieldValue.serverTimestamp(),
   });
 
-  // २. लँड ओनरच्या पेआउटची नोंद (नेहमी मूळ रक्कमच netAmount म्हणून राहील)
+  // २. लँड ओनरच्या पेआउटची नोंद
   const payoutRef = await db.collection("payouts").add({
     ownerId,
     bookingId: bookingId || null,
@@ -320,7 +333,7 @@ async function processBookingPayout({
     platformFee: breakdown.platformFee,
     razorpayFee: breakdown.razorpayFee,
     pointsDiscount: breakdown.pointsDiscount,
-    totalFees: roundTwo(breakdown.platformFee + breakdown.razorpayFee),
+    totalFees: toRupees(breakdown.platformFeePaise + breakdown.razorpayFeePaise),
     createdAt: FieldValue.serverTimestamp(),
   });
 
@@ -331,11 +344,10 @@ async function processBookingPayout({
     payoutId: payoutRef.id,
     feeRecordId: feeRef.id,
     ...breakdown,
-    payoutAmount: breakdown.baseAmount,
   };
 }
 
-// २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे (API Endpoint)
+// २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे
 app.post("/api/transfer-to-landowner", async (req, res) => {
   const { ownerId, paymentId, amount, bookingId, customerId, pointsUsed } =
     req.body;
@@ -367,12 +379,6 @@ app.post("/api/transfer-to-landowner", async (req, res) => {
 
 // ३. Razorpay Webhook Endpoint
 app.post("/api/razorpay-webhook", async (req, res) => {
-  console.log(
-    "Raw Body received:",
-    req.rawBody ? req.rawBody.toString() : "empty"
-  );
-  console.log("Headers received:", JSON.stringify(req.headers));
-
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     const signature = req.headers["x-razorpay-signature"];
@@ -387,39 +393,21 @@ app.post("/api/razorpay-webhook", async (req, res) => {
         .digest("hex");
 
       if (expectedSignature !== signature) {
-        console.error(
-          "Signature mismatch. Expected:",
-          expectedSignature,
-          "Got:",
-          signature
-        );
         return res.status(400).json({ error: "Invalid webhook signature." });
       }
     }
 
     const event = req.body?.event;
-    console.log("Webhook event received:", event);
 
     if (event === "payment.captured" || event === "order.paid") {
       const paymentEntity = req.body?.payload?.payment?.entity;
       const notes = paymentEntity?.notes || {};
-
-      console.log("Payment Entity:", JSON.stringify(paymentEntity));
-      console.log("Notes received:", JSON.stringify(notes));
 
       const ownerId = notes.ownerId;
       const bookingId = notes.bookingId || null;
       const customerId = notes.customerId || null;
       const baseAmount = notes.baseAmount ? Number(notes.baseAmount) : 0;
       const pointsUsed = notes.pointsUsed ? Number(notes.pointsUsed) : 0;
-
-      console.log("Extracted data:", {
-        ownerId,
-        bookingId,
-        customerId,
-        baseAmount,
-        pointsUsed,
-      });
 
       if (ownerId && baseAmount > 0) {
         await processBookingPayout({
@@ -430,13 +418,8 @@ app.post("/api/razorpay-webhook", async (req, res) => {
           baseAmount,
           pointsUsed,
         });
-      } else {
-        console.warn(
-          "Skipping payout processing: missing ownerId or 0 baseAmount"
-        );
       }
     }
-
     return res.status(200).json({ received: true });
   } catch (error) {
     console.error("Webhook Error:", error);
@@ -458,7 +441,7 @@ app.post("/api/record-manual-settlement", async (req, res) => {
     return res.status(400).json({ error: "Invalid payout details." });
   }
 
-  const settledAmount = roundTwo(numericAmount);
+  const settledAmountPaise = toPaise(numericAmount);
 
   try {
     const walletRef = db.collection("wallets").doc(ownerId);
@@ -466,26 +449,28 @@ app.post("/api/record-manual-settlement", async (req, res) => {
 
     await db.runTransaction(async (transaction) => {
       const walletDoc = await transaction.get(walletRef);
-      const currentBalance = walletDoc.exists
-        ? Number(walletDoc.data().balance || 0)
+      const currentBalancePaise = walletDoc.exists
+        ? toPaise(walletDoc.data().balance || 0)
         : 0;
-      const currentTotalSettled = Number(walletDoc.data()?.totalSettled || 0);
+      const currentTotalSettledPaise = toPaise(walletDoc.data()?.totalSettled || 0);
 
-      if (settledAmount > roundTwo(currentBalance)) {
+      if (settledAmountPaise > currentBalancePaise) {
         throw new Error(
-          `Settlement amount (${settledAmount}) exceeds wallet balance (${roundTwo(currentBalance)}).`
+          `Settlement amount exceeds available wallet balance.`
         );
       }
 
-      remainingBalance = roundTwo(currentBalance - settledAmount);
-      const nextTotalSettled = roundTwo(currentTotalSettled + settledAmount);
+      const remainingBalancePaise = currentBalancePaise - settledAmountPaise;
+      const nextTotalSettledPaise = currentTotalSettledPaise + settledAmountPaise;
+
+      remainingBalance = toRupees(remainingBalancePaise);
 
       transaction.set(
         walletRef,
         {
           uid: ownerId,
           balance: remainingBalance,
-          totalSettled: nextTotalSettled,
+          totalSettled: toRupees(nextTotalSettledPaise),
           lastSettledAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -495,7 +480,7 @@ app.post("/api/record-manual-settlement", async (req, res) => {
 
     const payoutRef = await db.collection("payouts").add({
       ownerId,
-      netAmount: settledAmount,
+      netAmount: toRupees(settledAmountPaise),
       remainingWalletBalance: remainingBalance,
       status: "settled",
       utrOrRefId: String(utrOrRefId).trim(),
@@ -511,23 +496,24 @@ app.post("/api/record-manual-settlement", async (req, res) => {
     });
   } catch (error) {
     console.error("Manual Settlement Error:", error);
-    const statusCode = error.message.includes("exceeds wallet balance")
+    const statusCode = error.message.includes("exceeds")
       ? 400
       : 500;
     return res.status(statusCode).json({ error: error.message });
   }
 });
+
 // ५. बुकिंग रद्द झाल्यावर किंवा गरजेनुसार Razorpay रिफंड करणे
 app.post("/api/refund", async (req, res) => {
   try {
     if (!razorpay) {
       return res.status(500).json({
         success: false,
-        error: "Razorpay client is not initialized. Check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.",
+        error: "Razorpay client is not initialized.",
       });
     }
 
-    const { paymentId, amount, reason, bookingId, ownerId, customerId } = req.body;
+    const { paymentId, amount, reason, bookingId, ownerId, customerId, pointsUsed } = req.body;
 
     if (!paymentId || typeof paymentId !== "string" || !paymentId.trim()) {
       return res.status(400).json({
@@ -545,8 +531,7 @@ app.post("/api/refund", async (req, res) => {
     }
 
     const cleanPaymentId = paymentId.trim();
-    const refundAmount = roundTwo(numericAmount);
-    const amountInPaise = Math.round(refundAmount * 100);
+    const amountInPaise = toPaise(numericAmount);
 
     // १. Razorpay वर रिफंड कॉल करणे
     const refund = await razorpay.payments.refund(cleanPaymentId, {
@@ -567,14 +552,15 @@ app.post("/api/refund", async (req, res) => {
       bookingId: bookingId || null,
       ownerId: ownerId || null,
       customerId: customerId || null,
-      amount: refundAmount,
+      amount: toRupees(amountInPaise),
       amountInPaise,
       status: refund.status || "processed",
       reason: reason || "पार्किंग कॅन्सलेशन",
+      pointsUsed: Number(pointsUsed) || 0,
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    // ३. बुकिंग डॉक्युमेंट अपडेट करणे (bookingId दिला असल्यास)
+    // ३. बुकिंग डॉक्युमेंट अपडेट करणे
     if (bookingId) {
       await db
         .collection("bookings")
@@ -583,26 +569,29 @@ app.post("/api/refund", async (req, res) => {
           {
             status: "refunded",
             refundId: refund.id,
-            refundAmount,
+            refundAmount: toRupees(amountInPaise),
             refundedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
     }
 
-    // ४. लँड ओनरच्या वॉलेटमधून रक्कम वजा करायची असल्यास (ownerId आणि wallet_fallback मध्ये रक्कम जमा झाली असल्यास)
-    if (ownerId) {
+    // ४. लँड ओनरच्या वॉलेटमधून योग्य ती मूळ रक्कम वजा करणे
+    if (ownerId && pointsUsed) {
+      const breakdown = calculateBreakdown(amount / (1 + pointsUsed/10000), 0); // अंदाजित मूळ वाटा
+      const landownerDeductionPaise = breakdown.basePaise;
+
       const walletRef = db.collection("wallets").doc(String(ownerId));
       await db.runTransaction(async (transaction) => {
         const walletDoc = await transaction.get(walletRef);
         if (walletDoc.exists) {
-          const data = walletDoc.data();
-          const currentBalance = Number(data.balance || 0);
-          const nextBalance = roundTwo(Math.max(0, currentBalance - refundAmount));
+          const currentBalancePaise = toPaise(walletDoc.data().balance || 0);
+          const nextBalancePaise = Math.max(0, currentBalancePaise - landownerDeductionPaise);
+          
           transaction.set(
             walletRef,
             {
-              balance: nextBalance,
+              balance: toRupees(nextBalancePaise),
               lastRefundId: refund.id,
               updatedAt: FieldValue.serverTimestamp(),
             },
@@ -627,6 +616,7 @@ app.post("/api/refund", async (req, res) => {
     });
   }
 });
+
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
   console.log("Firebase Admin SDK initialized successfully!");
