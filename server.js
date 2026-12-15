@@ -1,532 +1,575 @@
 const express = require("express");
 const crypto = require("crypto");
 const Razorpay = require("razorpay");
-const { initializeApp, cert } = require("firebase-admin/app");
-const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const fs = require("fs");
 
-const serviceAccount = fs.existsSync("/etc/secrets/serviceAccountKey.json")
-  ? require("/etc/secrets/serviceAccountKey.json")
-  : require("./serviceAccountKey.json");
+const { initializeApp, cert, getApps } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
+const {
+  getFirestore,
+  FieldValue,
+} = require("firebase-admin/firestore");
 
-initializeApp({
-  credential: cert(serviceAccount),
-});
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// FIREBASE
+const serviceAccountPath = fs.existsSync(
+  "/etc/secrets/serviceAccountKey.json"
+)
+  ? "/etc/secrets/serviceAccountKey.json"
+  : "./serviceAccountKey.json";
+
+if (getApps().length === 0) {
+  initializeApp({
+    credential: cert(require(serviceAccountPath)),
+  });
+}
 
 const db = getFirestore();
-const app = express();
+const auth = getAuth();
 
+// RAZORPAY
+const KEY_ID = process.env.RAZORPAY_KEY_ID;
+const KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
+const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
+
+if (!KEY_ID || !KEY_SECRET) {
+  console.error("Razorpay keys missing in Render environment.");
+}
+
+const razorpay = new Razorpay({
+  key_id: KEY_ID,
+  key_secret: KEY_SECRET,
+});
+
+// MIDDLEWARE
 app.use(
   express.json({
     verify: (req, res, buf) => {
-      req.rawBody = buf;
+      req.rawBody = Buffer.from(buf);
     },
   })
 );
 
-const PORT = process.env.PORT || 3000;
+// AUTHENTICATION
+async function authenticate(req, res, next) {
+  try {
+    const header = req.headers.authorization || "";
 
-const razorpay =
-  process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET
-    ? new Razorpay({
-        key_id: process.env.RAZORPAY_KEY_ID,
-        key_secret: process.env.RAZORPAY_KEY_SECRET,
-      })
-    : null;
+    if (!header.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Login required",
+      });
+    }
 
-// १ रुपया = १०० पैसे (पूर्णांकात हिशोब)
-function toPaise(rupees) {
-  return Math.round(Number(rupees) * 100);
+    const token = header.substring(7);
+    req.user = await auth.verifyIdToken(token);
+    next();
+  } catch (error) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid login token",
+    });
+  }
 }
 
-function toRupees(paise) {
-  return Number((paise / 100).toFixed(2));
-}
+// AMOUNT CALCULATION (ALL AMOUNTS IN PAISE)
+function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
+  const platformFee = Math.round(basePaise * 0.02);
+  const gatewayFee = Math.round(basePaise * 0.0236);
 
-// १०० पॉईंट्स = ₹१.
-// नियम: Referral Points फक्त Parking Charge + Platform Fee वरच वापरता येतील, Gateway Fee वर नाही.
-// लँड ओनरची मूळ रक्कम (baseAmount) कधीही कमी होणार नाही.
-function calculateBreakdown(baseAmount, pointsUsed = 0) {
-  const platformFeePercent = 2;
-  const razorpayFeePercent = 2.36; // 2% + 18% GST = 2.36% (₹100 वर ₹2.36)
-
-  const basePaise = toPaise(baseAmount);
-  const platformFeePaise = Math.round(basePaise * (platformFeePercent / 100));
-  const razorpayFeePaise = Math.round(basePaise * (razorpayFeePercent / 100));
-
-  const rawCustomerChargePaise = basePaise + platformFeePaise + razorpayFeePaise;
-
-  // पॉईंट्स फक्त Parking Charge + Platform Fee पर्यंतच मर्यादित (Gateway Fee वर नाही)
-  const maxRedeemablePaise = basePaise + platformFeePaise;
-
-  const rawSafePoints = Math.max(0, Math.floor(Number(pointsUsed) || 0));
-  const usablePoints = Math.min(maxRedeemablePaise, rawSafePoints);
-  const pointsDiscountPaise = Math.floor(usablePoints / 100) * 100;
-
-  const finalCustomerChargePaise = Math.max(
-    razorpayFeePaise,
-    rawCustomerChargePaise - pointsDiscountPaise
+  // Points: 100 points = ₹1 = 100 paise
+  const maximumPoints = basePaise + platformFee;
+  const requested = Math.max(0, Math.floor(Number(requestedPoints) || 0));
+  const usablePoints = Math.min(
+    requested,
+    Math.max(0, Math.floor(Number(availablePoints) || 0)),
+    Math.floor(maximumPoints / 100) * 100
   );
 
-  // Platform Fee मधून डिस्काउंट वजा केल्यावर उरणारा निव्वळ नफा
-  const netPlatformFeePaise = Math.max(0, platformFeePaise - pointsDiscountPaise);
+  const pointsDiscount = Math.floor(usablePoints / 100) * 100;
+
+  const totalBeforePoints = basePaise + platformFee + gatewayFee;
+  const totalAfterPoints = Math.max(0, totalBeforePoints - pointsDiscount);
 
   return {
-    baseAmount: toRupees(basePaise),
-    platformFeePercent,
-    razorpayFeePercent,
-    platformFee: toRupees(platformFeePaise),
-    netPlatformFee: toRupees(netPlatformFeePaise),
-    razorpayFee: toRupees(razorpayFeePaise),
-    rawCustomerCharge: toRupees(rawCustomerChargePaise),
-    pointsUsed: pointsDiscountPaise,
-    pointsDiscount: toRupees(pointsDiscountPaise),
-    totalCustomerCharge: toRupees(finalCustomerChargePaise),
-    landownerPayable: toRupees(basePaise),
-
-    // Internal Paise values for calculation
     basePaise,
-    platformFeePaise,
-    netPlatformFeePaise,
-    razorpayFeePaise,
-    finalCustomerChargePaise,
+    platformFee,
+    gatewayFee,
+    pointsUsed: usablePoints,
+    pointsDiscount,
+    totalPaise: totalAfterPoints,
   };
 }
 
+// GET SERVER STATUS
 app.get("/", (req, res) => {
-  res.send("ParkMitra server is running (Paise & Gateway Fee Logic Active)!");
+  res.json({
+    success: true,
+    message: "Park मित्रा server is running!",
+  });
 });
 
-// १. लँड ओनरचे बँक डिटेल्स व रेझरपे लिंक अकाऊंट Firestore मध्ये सेव्ह करणे
-app.post("/api/register-landowner-bank", async (req, res) => {
-  const { uid, name, email, phone, accountNumber, ifscCode, panNumber, upiId } =
-    req.body;
-
-  if (!uid || !name || !accountNumber || !ifscCode) {
-    return res.status(400).json({ error: "Missing required bank details." });
-  }
-
+// CREATE RAZORPAY ORDER
+app.post("/api/create-order", authenticate, async (req, res) => {
   try {
-    const bankRef = db.collection("landowner_bank_details").doc(uid);
+    const uid = req.user.uid;
 
-    await bankRef.set(
-      {
-        uid,
-        accountHolderName: name,
-        email: email || "",
-        phone: phone || "",
-        accountNumber: String(accountNumber).trim(),
-        ifscCode: String(ifscCode).trim().toUpperCase(),
-        panNumber: panNumber ? String(panNumber).trim().toUpperCase() : "",
-        upiId: upiId ? String(upiId).trim().toLowerCase() : "",
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
+    const {
+      locationId,
+      slotId,
+      vehicleNumber,
+      duration,
+      baseAmount,
+      pointsRequested = 0,
+      isExit = false,
+    } = req.body;
+
+    const numericBase = Number(baseAmount);
+
+    if (
+      !locationId ||
+      !slotId ||
+      !vehicleNumber ||
+      !duration ||
+      !Number.isFinite(numericBase) ||
+      numericBase <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking details",
+      });
+    }
+
+    const locationRef = db.collection("parking_locations").doc(locationId);
+    const slotRef = locationRef.collection("slots").doc(slotId);
+
+    const [locationSnap, slotSnap, userSnap] = await Promise.all([
+      locationRef.get(),
+      slotRef.get(),
+      db.collection("users").doc(uid).get(),
+    ]);
+
+    if (!locationSnap.exists || !slotSnap.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Parking location or slot not found",
+      });
+    }
+
+    const slot = slotSnap.data() || {};
+    const location = locationSnap.data() || {};
+
+    const ownerId =
+      slot.ownerId ||
+      location.ownerId ||
+      location.userId ||
+      location.createdBy;
+
+    if (!ownerId) {
+      return res.status(400).json({
+        success: false,
+        message: "Parking owner not found",
+      });
+    }
+
+    if (isExit && ownerId !== uid) {
+      return res.status(403).json({
+        success: false,
+        message: "Only the parking owner can complete exit payment",
+      });
+    }
+
+    if (!isExit && slot.isBooked === true) {
+      return res.status(409).json({
+        success: false,
+        message: "This parking slot is already booked",
+      });
+    }
+
+    const pointsBalance = Number(userSnap.data()?.points || 0);
+    const basePaise = Math.round(numericBase * 100);
+
+    const breakdown = calculateBreakdown(
+      basePaise,
+      pointsBalance,
+      pointsRequested
     );
 
-    let razorpayAccountId = null;
-    if (
-      process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
-      razorpay &&
-      email &&
-      panNumber
-    ) {
-      try {
-        const linkedAccount = await razorpay.accounts.create({
-          email,
-          phone: phone || "9999999999",
-          type: "route",
-          legal_business_name: name,
-          business_type: "individual",
-          contact_name: name,
-          profile: {
-            category: "parking",
-            subcategory: "parking_lot",
-          },
-          legal_info: {
-            pan: String(panNumber).trim().toUpperCase(),
-          },
-        });
-        razorpayAccountId = linkedAccount.id;
-
-        await bankRef.update({
-          razorpayAccountId,
-          isVerified: true,
-        });
-      } catch (rzpErr) {
-        console.warn("Razorpay Route skipped/pending:", rzpErr.message);
-      }
+    if (breakdown.totalPaise <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment amount",
+      });
     }
 
-    return res.status(200).json({
+    const order = await razorpay.orders.create({
+      amount: breakdown.totalPaise,
+      currency: "INR",
+      receipt: `park_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`,
+      notes: {
+        customerId: uid,
+        ownerId,
+        locationId,
+        slotId,
+        isExit: String(Boolean(isExit)),
+      },
+    });
+
+    await db.collection("payment_orders").doc(order.id).set({
+      orderId: order.id,
+      customerId: uid,
+      ownerId,
+      locationId,
+      slotId,
+      vehicleNumber: String(vehicleNumber).trim(),
+      duration,
+      isExit: Boolean(isExit),
+      basePaise: breakdown.basePaise,
+      platformFeePaise: breakdown.platformFee,
+      gatewayFeePaise: breakdown.gatewayFee,
+      pointsUsed: breakdown.pointsUsed,
+      pointsDiscountPaise: breakdown.pointsDiscount,
+      totalPaise: breakdown.totalPaise,
+      status: "created",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    return res.json({
       success: true,
-      razorpayAccountId,
-      message: razorpayAccountId
-        ? "Bank & Razorpay Linked Account saved."
-        : "Bank details saved to Firestore.",
+      keyId: KEY_ID,
+      orderId: order.id,
+      amount: breakdown.totalPaise,
+      currency: "INR",
+      baseAmount: breakdown.basePaise,
+      platformFee: breakdown.platformFee,
+      gatewayFee: breakdown.gatewayFee,
+      pointsUsed: breakdown.pointsUsed,
+      pointsDiscount: breakdown.pointsDiscount,
     });
   } catch (error) {
-    console.error("Register Bank Error:", error);
-    return res.status(500).json({ error: error.message });
+    console.error("Create order error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to create payment order",
+    });
   }
 });
 
-// मुख्य प्रोसेसिंग फंक्शन: पूर्ण हिशोब (पैशांत), पॉईंट्स कपात आणि Firestore मध्ये सर्व नोंदी
-async function processBookingPayout({
-  ownerId,
-  paymentId,
-  bookingId,
-  customerId,
-  baseAmount,
-  pointsUsed = 0,
-}) {
-  const numericBase = Number(baseAmount);
-  if (!ownerId || !Number.isFinite(numericBase) || numericBase <= 0) {
-    throw new Error("Invalid ownerId or baseAmount.");
-  }
+// VERIFY RAZORPAY PAYMENT SIGNATURE
+function verifySignature(orderId, paymentId, signature) {
+  if (!KEY_SECRET) return false;
 
-  const cleanPaymentId = paymentId ? String(paymentId).trim() : null;
+  const expected = crypto
+    .createHmac("sha256", KEY_SECRET)
+    .update(`${orderId}|${paymentId}`)
+    .digest("hex");
 
-  if (cleanPaymentId) {
-    const existingTx = await db
-      .collection("transactions")
-      .where("paymentId", "==", cleanPaymentId)
-      .limit(1)
-      .get();
+  const a = Buffer.from(expected);
+  const b = Buffer.from(String(signature || ""));
 
-    if (!existingTx.empty) {
-      const existingData = existingTx.docs[0].data();
-      return {
-        duplicate: true,
-        transactionId: existingTx.docs[0].id,
-        ...existingData,
-      };
-    }
-  }
-
-  const breakdown = calculateBreakdown(numericBase, pointsUsed);
-
-  // ग्राहकाचे रेफरल पॉईंट्स वापरले असल्यास users कलेक्शनमधून सुरक्षितपणे वजा करणे
-  if (customerId && breakdown.pointsUsed > 0) {
-    const userRef = db.collection("users").doc(customerId);
-    await db.runTransaction(async (transaction) => {
-      const userDoc = await transaction.get(userRef);
-      if (userDoc.exists) {
-        const currentPoints = Math.max(
-          0,
-          Math.floor(Number(userDoc.data()?.points || 0))
-        );
-        const actualDeduction = Math.min(currentPoints, breakdown.pointsUsed);
-        const updatedPoints = currentPoints - actualDeduction;
-
-        transaction.set(
-          userRef,
-          {
-            points: updatedPoints,
-            lastPointsRedeemedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-    });
-  }
-
-  const bankDoc = await db
-    .collection("landowner_bank_details")
-    .doc(ownerId)
-    .get();
-  const razorpayAccountId = bankDoc.exists
-    ? bankDoc.data().razorpayAccountId
-    : null;
-
-  let mode = "wallet_fallback";
-  let payoutStatus = "credited_to_wallet";
-  let transferId = null;
-
-  if (
-    process.env.ENABLE_RAZORPAY_ROUTE === "true" &&
-    razorpay &&
-    razorpayAccountId &&
-    cleanPaymentId
-  ) {
-    try {
-      const transfer = await razorpay.payments.transfer(cleanPaymentId, {
-        transfers: [
-          {
-            account: razorpayAccountId,
-            amount: breakdown.basePaise, // लँड ओनरला 100% मूळ रक्कम
-            currency: "INR",
-            notes: {
-              ownerId,
-              bookingId: bookingId || "",
-              purpose: "Park Mitra Slot Payout",
-            },
-            on_hold: 0,
-          },
-        ],
-      });
-
-      mode = "route_transfer";
-      payoutStatus = "transferred";
-      transferId = transfer.items?.[0]?.id || null;
-    } catch (routeErr) {
-      console.warn(
-        "Razorpay transfer failed, defaulting to wallet:",
-        routeErr.message
-      );
-    }
-  }
-
-  if (mode === "wallet_fallback") {
-    const walletRef = db.collection("wallets").doc(ownerId);
-    await db.runTransaction(async (transaction) => {
-      const walletDoc = await transaction.get(walletRef);
-      const data = walletDoc.exists ? walletDoc.data() : {};
-
-      const currentBalancePaise = toPaise(data.balance || 0);
-      const currentTotalEarnedPaise = toPaise(data.totalEarned || 0);
-      const currentTotalSettledPaise = toPaise(data.totalSettled || 0);
-
-      const newBalance = toRupees(currentBalancePaise + breakdown.basePaise);
-      const newTotalEarned = toRupees(
-        currentTotalEarnedPaise + breakdown.basePaise
-      );
-
-      transaction.set(
-        walletRef,
-        {
-          uid: ownerId,
-          balance: newBalance,
-          totalEarned: newTotalEarned,
-          totalSettled: toRupees(currentTotalSettledPaise),
-          lastPaymentId: cleanPaymentId,
-          lastCreditedAmount: breakdown.baseAmount,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    });
-  }
-
-  // १. पूर्ण व्यवहार (Transaction) ची नोंद
-  const txRef = await db.collection("transactions").add({
-    ownerId,
-    customerId: customerId || null,
-    bookingId: bookingId || null,
-    paymentId: cleanPaymentId,
-    transferId,
-    mode,
-    status: "completed",
-    baseAmount: breakdown.baseAmount,
-    platformFeePercent: breakdown.platformFeePercent,
-    platformFee: breakdown.platformFee,
-    netPlatformFee: breakdown.netPlatformFee,
-    razorpayFeePercent: breakdown.razorpayFeePercent,
-    razorpayFee: breakdown.razorpayFee,
-    rawCustomerCharge: breakdown.rawCustomerCharge,
-    pointsUsed: breakdown.pointsUsed,
-    pointsDiscount: breakdown.pointsDiscount,
-    totalCustomerCharge: breakdown.totalCustomerCharge,
-    landownerShare: breakdown.baseAmount,
-    createdAt: FieldValue.serverTimestamp(),
-  });
-
-  // २. लँड ओनरच्या पेआउटची नोंद
-  const payoutRef = await db.collection("payouts").add({
-    ownerId,
-    bookingId: bookingId || null,
-    paymentId: cleanPaymentId,
-    razorpayAccountId: razorpayAccountId || null,
-    transferId,
-    grossAmount: breakdown.rawCustomerCharge,
-    pointsDiscount: breakdown.pointsDiscount,
-    platformFee: breakdown.platformFee,
-    razorpayFee: breakdown.razorpayFee,
-    netAmount: breakdown.baseAmount,
-    status: payoutStatus,
-    createdAt: FieldValue.serverTimestamp(),
-  });
-
-  // ३. प्लॅटफॉर्म फी आणि रेझरपे फीची स्वतंत्र नोंद
-  const feeRef = await db.collection("platform_fees").add({
-    ownerId,
-    bookingId: bookingId || null,
-    paymentId: cleanPaymentId,
-    baseAmount: breakdown.baseAmount,
-    platformFee: breakdown.platformFee,
-    netPlatformFee: breakdown.netPlatformFee,
-    razorpayFee: breakdown.razorpayFee,
-    pointsDiscount: breakdown.pointsDiscount,
-    totalFees: toRupees(breakdown.platformFeePaise + breakdown.razorpayFeePaise),
-    createdAt: FieldValue.serverTimestamp(),
-  });
-
-  return {
-    duplicate: false,
-    mode,
-    transactionId: txRef.id,
-    payoutId: payoutRef.id,
-    feeRecordId: feeRef.id,
-    ...breakdown,
-  };
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-// २. पेमेंट झाल्यावर लँड ओनरला मूळ रक्कम देणे
-app.post("/api/transfer-to-landowner", async (req, res) => {
-  const { ownerId, paymentId, amount, bookingId, customerId, pointsUsed } =
-    req.body;
-  const baseAmount = Number(amount);
-
-  if (!ownerId || !Number.isFinite(baseAmount) || baseAmount <= 0) {
-    return res.status(400).json({ error: "Invalid ownerId or amount." });
-  }
-
-  try {
-    const result = await processBookingPayout({
-      ownerId,
-      paymentId,
-      bookingId,
-      customerId,
-      baseAmount,
-      pointsUsed: Number(pointsUsed) || 0,
-    });
-
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Transfer Error:", error);
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// ३. Razorpay Webhook Endpoint
-app.post("/api/razorpay-webhook", async (req, res) => {
-  try {
-    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    const signature = req.headers["x-razorpay-signature"];
-
-    if (webhookSecret) {
-      if (!signature || !req.rawBody) {
-        return res.status(400).json({ error: "Missing webhook signature." });
-      }
-      const expectedSignature = crypto
-        .createHmac("sha256", webhookSecret)
-        .update(req.rawBody)
-        .digest("hex");
-
-      if (expectedSignature !== signature) {
-        return res.status(400).json({ error: "Invalid webhook signature." });
-      }
-    }
-
-    const event = req.body?.event;
-
-    if (event === "payment.captured" || event === "order.paid") {
-      const paymentEntity = req.body?.payload?.payment?.entity;
-      const notes = paymentEntity?.notes || {};
-
-      const ownerId = notes.ownerId;
-      const bookingId = notes.bookingId || null;
-      const customerId = notes.customerId || null;
-      const baseAmount = notes.baseAmount ? Number(notes.baseAmount) : 0;
-      const pointsUsed = notes.pointsUsed ? Number(notes.pointsUsed) : 0;
-
-      if (ownerId && baseAmount > 0) {
-        await processBookingPayout({
-          ownerId,
-          paymentId: paymentEntity.id,
-          bookingId,
-          customerId,
-          baseAmount,
-          pointsUsed,
-        });
-      }
-    }
-    return res.status(200).json({ received: true });
-  } catch (error) {
-    console.error("Webhook Error:", error);
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// ४. लँड ओनरला थेट पैसे दिल्यावर नोंद करणे (Manual Settlement)
-app.post("/api/record-manual-settlement", async (req, res) => {
-  const { ownerId, amount, utrOrRefId, notes } = req.body;
-  const numericAmount = Number(amount);
+// COMPLETE PAYMENT AND UPDATE FIREBASE
+async function completePayment(orderId, paymentId, uid) {
+  const orderRef = db.collection("payment_orders").doc(orderId);
+  const payment = await razorpay.payments.fetch(paymentId);
 
   if (
-    !ownerId ||
-    !Number.isFinite(numericAmount) ||
-    numericAmount <= 0 ||
-    !utrOrRefId
+    payment.order_id !== orderId ||
+    payment.currency !== "INR" ||
+    payment.amount === undefined ||
+    payment.status !== "captured"
   ) {
-    return res.status(400).json({ error: "Invalid payout details." });
+    throw new Error("Payment is not captured or does not match order");
   }
 
-  const settledAmountPaise = toPaise(numericAmount);
+  const result = await db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
 
-  try {
-    const walletRef = db.collection("wallets").doc(ownerId);
-    let remainingBalance = 0;
+    if (!orderSnap.exists) {
+      throw new Error("Payment order not found");
+    }
 
-    await db.runTransaction(async (transaction) => {
-      const walletDoc = await transaction.get(walletRef);
-      const currentBalancePaise = walletDoc.exists
-        ? toPaise(walletDoc.data().balance || 0)
-        : 0;
-      const currentTotalSettledPaise = toPaise(
-        walletDoc.data()?.totalSettled || 0
-      );
+    const order = orderSnap.data();
 
-      if (settledAmountPaise > currentBalancePaise) {
-        throw new Error(`Settlement amount exceeds available wallet balance.`);
+    if (order.customerId !== uid) {
+      throw new Error("Payment user mismatch");
+    }
+
+    if (order.status === "completed") {
+      return { alreadyCompleted: true, order };
+    }
+
+    if (order.status !== "created") {
+      throw new Error("Order is not payable");
+    }
+
+    if (Number(payment.amount) !== Number(order.totalPaise)) {
+      throw new Error("Payment amount mismatch");
+    }
+
+    const locationRef = db.collection("parking_locations").doc(order.locationId);
+    const slotRef = locationRef.collection("slots").doc(order.slotId);
+    const userRef = db.collection("users").doc(uid);
+    const ownerRef = db.collection("wallets").doc(order.ownerId);
+    const transactionRef = db.collection("transactions").doc(paymentId);
+    const payoutRef = db.collection("payouts").doc(paymentId);
+    const feeRef = db.collection("platform_fees").doc(paymentId);
+
+    const [
+      locationSnap,
+      slotSnap,
+      userSnap,
+      ownerSnap,
+      transactionSnap,
+    ] = await Promise.all([
+      tx.get(locationRef),
+      tx.get(slotRef),
+      tx.get(userRef),
+      tx.get(ownerRef),
+      tx.get(transactionRef),
+    ]);
+
+    if (transactionSnap.exists) {
+      throw new Error("Payment already processed");
+    }
+
+    if (!locationSnap.exists || !slotSnap.exists || !userSnap.exists) {
+      throw new Error("Location, slot, or customer account not found");
+    }
+
+    const slot = slotSnap.data() || {};
+    const location = locationSnap.data() || {};
+    const user = userSnap.data() || {};
+    const currentPoints = Number(user.points || 0);
+
+    if (currentPoints < Number(order.pointsUsed || 0)) {
+      throw new Error("Insufficient referral points");
+    }
+
+    if (order.isExit) {
+      if (order.ownerId !== uid) {
+        throw new Error("Invalid exit payment owner");
       }
 
-      const remainingBalancePaise = currentBalancePaise - settledAmountPaise;
-      const nextTotalSettledPaise =
-        currentTotalSettledPaise + settledAmountPaise;
+      if (slot.ownerId && slot.ownerId !== uid) {
+        throw new Error("Exit slot owner mismatch");
+      }
+    } else if (slot.isBooked === true) {
+      throw new Error("Slot has already been booked");
+    }
 
-      remainingBalance = toRupees(remainingBalancePaise);
+    // Deduct referral points only after verified payment.
+    if (Number(order.pointsUsed || 0) > 0) {
+      tx.update(userRef, {
+        points: FieldValue.increment(-Number(order.pointsUsed)),
+      });
 
-      transaction.set(
-        walletRef,
+      tx.set(
+        userRef.collection("points_redemptions").doc(paymentId),
         {
-          uid: ownerId,
-          balance: remainingBalance,
-          totalSettled: toRupees(nextTotalSettledPaise),
-          lastSettledAt: FieldValue.serverTimestamp(),
+          pointsUsed: Number(order.pointsUsed),
+          discountPaise: Number(order.pointsDiscountPaise || 0),
+          paymentId,
+          createdAt: FieldValue.serverTimestamp(),
+        }
+      );
+    }
+
+    // Owner receives full base amount in wallet.
+    const ownerBalance = Number(ownerSnap.data()?.balance || 0);
+    const currentAvailableSlots = Number(location.availableSlots || 0);
+
+    if (!order.isExit) {
+      tx.set(
+        ownerRef,
+        {
+          balance: ownerBalance + Number(order.basePaise) / 100,
+          ownerId: order.ownerId,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+
+      tx.set(payoutRef, {
+        ownerId: order.ownerId,
+        customerId: uid,
+        paymentId,
+        baseAmount: Number(order.basePaise) / 100,
+        status: "wallet_credited",
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.update(slotRef, {
+        isBooked: true,
+        isPaymentPending: false,
+        vehicle: order.vehicleNumber,
+        bookedAt: FieldValue.serverTimestamp(),
+        bookedHours: order.duration,
+        bookedBy: uid,
+        razorpayPaymentId: paymentId,
+        paidAmount: Number(order.totalPaise) / 100,
+        lastBaseAmount: Number(order.basePaise) / 100,
+        lastPlatformFee: Number(order.platformFeePaise) / 100,
+        lastRazorpayFee: Number(order.gatewayFeePaise) / 100,
+        lastPointsUsed: Number(order.pointsUsed || 0),
+        lastPointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
+        lastTotalPaid: Number(order.totalPaise) / 100,
+        ownerId: order.ownerId,
+      });
+
+      tx.update(locationRef, {
+        availableSlots: Math.max(0, currentAvailableSlots - 1),
+      });
+    } else {
+      tx.update(slotRef, {
+        isBooked: false,
+        isPaymentPending: false,
+        vehicle: "",
+        bookedAt: null,
+        bookedHours: 0,
+        bookedBy: null,
+        razorpayPaymentId: null,
+        paidAmount: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.update(locationRef, {
+        availableSlots: currentAvailableSlots + 1,
+      });
+    }
+
+    tx.set(transactionRef, {
+      paymentId,
+      orderId,
+      customerId: uid,
+      ownerId: order.ownerId,
+      locationId: order.locationId,
+      slotId: order.slotId,
+      baseAmount: Number(order.basePaise) / 100,
+      platformFee: Number(order.platformFeePaise) / 100,
+      gatewayFee: Number(order.gatewayFeePaise) / 100,
+      pointsUsed: Number(order.pointsUsed || 0),
+      pointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
+      totalPaid: Number(order.totalPaise) / 100,
+      status: "completed",
+      createdAt: FieldValue.serverTimestamp(),
     });
 
-    const payoutRef = await db.collection("payouts").add({
-      ownerId,
-      netAmount: toRupees(settledAmountPaise),
-      remainingWalletBalance: remainingBalance,
-      status: "settled",
-      utrOrRefId: String(utrOrRefId).trim(),
-      notes: notes || "Manual payout via bank/UPI",
-      settledAt: FieldValue.serverTimestamp(),
+    tx.set(feeRef, {
+      paymentId,
+      platformFee: Number(order.platformFeePaise) / 100,
+      gatewayFee: Number(order.gatewayFeePaise) / 100,
+      createdAt: FieldValue.serverTimestamp(),
     });
 
-    return res.status(200).json({
+    tx.update(orderRef, {
+      status: "completed",
+      paymentId,
+      completedAt: FieldValue.serverTimestamp(),
+    });
+
+    return { alreadyCompleted: false, order };
+  });
+
+  return result;
+}
+
+// VERIFY PAYMENT API
+app.post("/api/verify-payment", authenticate, async (req, res) => {
+  try {
+    const { orderId, paymentId, signature } = req.body;
+
+    if (!orderId || !paymentId || !signature) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment verification details missing",
+      });
+    }
+
+    if (!verifySignature(orderId, paymentId, signature)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment signature",
+      });
+    }
+
+    const result = await completePayment(orderId, paymentId, req.user.uid);
+
+    return res.json({
       success: true,
-      message: "Manual settlement recorded.",
-      payoutId: payoutRef.id,
-      remainingBalance,
+      message: result.alreadyCompleted
+        ? "Payment already completed"
+        : "Payment verified successfully",
+      order: result.order,
     });
   } catch (error) {
-    console.error("Manual Settlement Error:", error);
-    const statusCode = error.message.includes("exceeds") ? 400 : 500;
-    return res.status(statusCode).json({ error: error.message });
+    console.error("Payment verification error:", error);
+
+    return res.status(400).json({
+      success: false,
+      message: error.message,
+    });
   }
 });
 
+// RAZORPAY WEBHOOK
+app.post("/api/razorpay-webhook", async (req, res) => {
+  try {
+    if (!WEBHOOK_SECRET) {
+      return res.status(503).send("Webhook secret not configured");
+    }
+
+    const signature = req.headers["x-razorpay-signature"];
+
+    const expected = crypto
+      .createHmac("sha256", WEBHOOK_SECRET)
+      .update(req.rawBody)
+      .digest("hex");
+
+    const a = Buffer.from(expected);
+    const b = Buffer.from(String(signature || ""));
+
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(400).send("Invalid webhook signature");
+    }
+
+    const event = req.body.event;
+
+    if (event === "payment.captured") {
+      const payment = req.body.payload?.payment?.entity;
+
+      if (payment?.order_id && payment?.id) {
+        const orderSnap = await db
+          .collection("payment_orders")
+          .doc(payment.order_id)
+          .get();
+
+        if (orderSnap.exists) {
+          const order = orderSnap.data();
+
+          await completePayment(
+            payment.order_id,
+            payment.id,
+            order.customerId
+          );
+        }
+      }
+    }
+
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Webhook error:", error);
+    return res.status(500).send("Webhook processing failed");
+  }
+});
+
+// START SERVER
 app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-  console.log("Firebase Admin SDK initialized successfully!");
+  console.log(`Park Mitra server running on port ${PORT}`);
 });
