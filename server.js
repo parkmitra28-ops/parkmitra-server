@@ -112,6 +112,84 @@ app.get("/", (req, res) => {
   });
 });
 
+// REGISTER LANDOWNER BANK & UPI DETAILS
+app.post("/api/register-landowner-bank", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const {
+      accountNumber,
+      confirmAccountNumber,
+      ifscCode,
+      panNumber,
+      upiId,
+      accountHolderName,
+    } = req.body;
+
+    const accNo = String(accountNumber || "").trim();
+    const confirmAccNo = String(confirmAccountNumber || accNo).trim();
+    const ifsc = String(ifscCode || "").trim().toUpperCase();
+    const pan = String(panNumber || "").trim().toUpperCase();
+    const upi = String(upiId || "").trim();
+
+    if (!accNo || !ifsc) {
+      return res.status(400).json({
+        success: false,
+        message: "Account number and IFSC code are required",
+      });
+    }
+
+    if (confirmAccountNumber !== undefined && accNo !== confirmAccNo) {
+      return res.status(400).json({
+        success: false,
+        message: "Account number and confirm account number do not match",
+      });
+    }
+
+    await db
+      .collection("users")
+      .doc(uid)
+      .set(
+        {
+          bankDetails: {
+            accountHolderName: String(accountHolderName || "").trim(),
+            accountNumber: accNo,
+            ifscCode: ifsc,
+            panNumber: pan,
+            upiId: upi,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          upiId: upi,
+        },
+        { merge: true }
+      );
+
+    await db
+      .collection("wallets")
+      .doc(uid)
+      .set(
+        {
+          ownerId: uid,
+          upiId: upi,
+          bankAccountLast4: accNo.slice(-4),
+          ifscCode: ifsc,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+    return res.json({
+      success: true,
+      message: "Bank & payout details saved successfully",
+    });
+  } catch (error) {
+    console.error("Register landowner bank error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to save bank details",
+    });
+  }
+});
+
 // CREATE RAZORPAY ORDER
 app.post("/api/create-order", authenticate, async (req, res) => {
   try {
