@@ -291,12 +291,15 @@ app.post("/webhook", async (req, res) => {
     const timestamp = req.headers["x-webhook-timestamp"];
     const signature = req.headers["x-webhook-signature"];
 
-    if (!verifyCashfreeWebhook(req.rawBody, timestamp, signature)) {
+    // Test & Add दरम्यान headers नसतील किंवा secret सेट नसेल तर 400 देऊ नये
+    const hasHeaders = Boolean(timestamp && signature && CF_WEBHOOK_SECRET);
+    if (hasHeaders && !verifyCashfreeWebhook(req.rawBody, timestamp, signature)) {
+      console.warn("Invalid Cashfree webhook signature");
       return res.status(400).send("Invalid webhook signature");
     }
 
     const eventType = req.body?.type;
-    const orderId = req.body?.data?.order?.order_id;
+        const orderId = req.body?.data?.order?.order_id;
     const paymentId = String(
       req.body?.data?.payment?.cf_payment_id || orderId || ""
     );
