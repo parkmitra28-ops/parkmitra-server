@@ -29,12 +29,16 @@ if (getApps().length === 0) {
 const db = getFirestore();
 const auth = getAuth();
 
-// CASHFREE PRODUCTION CONFIG
+// CASHFREE CONFIG (सध्या SANDBOX; प्रोडक्शनसाठी api.cashfree.com/pg वापरा)
+const CF_ENV = (process.env.CASHFREE_ENV || "SANDBOX").toUpperCase();
 const CF_APP_ID = process.env.CASHFREE_APP_ID;
 const CF_SECRET_KEY = process.env.CASHFREE_SECRET_KEY;
 const CF_WEBHOOK_SECRET =
   process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY;
-const CF_BASE_URL = "https://api.cashfree.com/pg";
+const CF_BASE_URL =
+  CF_ENV === "PRODUCTION"
+    ? "https://api.cashfree.com/pg"
+    : "https://sandbox.cashfree.com/pg";
 
 if (!CF_APP_ID || !CF_SECRET_KEY) {
   console.error("Cashfree keys missing in Render environment.");
@@ -198,6 +202,7 @@ app.post("/api/create-order", authenticate, async (req, res) => {
 
     const orderId = `order_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
     const amountRupees = Number((breakdown.totalPaise / 100).toFixed(2));
+    const cleanPhone = String(userData.phone || customerPhone).replace(/\D/g, "").slice(-10) || "9999999999";
 
     const cfResponse = await axios.post(
       `${CF_BASE_URL}/orders`,
@@ -209,7 +214,7 @@ app.post("/api/create-order", authenticate, async (req, res) => {
           customer_id: uid,
           customer_name: userData.name || "Park Mitra User",
           customer_email: userData.email || customerEmail,
-          customer_phone: userData.phone || customerPhone,
+          customer_phone: cleanPhone,
         },
         order_meta: {
           notify_url: "https://parkmitra-server.onrender.com/webhook",
@@ -227,6 +232,10 @@ app.post("/api/create-order", authenticate, async (req, res) => {
     );
 
     const cfData = cfResponse.data;
+
+    if (!cfData.payment_session_id) {
+      throw new Error("Cashfree did not return payment_session_id");
+    }
 
     await db.collection("payment_orders").doc(orderId).set({
       orderId,
@@ -268,7 +277,7 @@ app.post("/api/create-order", authenticate, async (req, res) => {
     );
     return res.status(500).json({
       success: false,
-      message: "Unable to create payment order",
+      message: error.response?.data?.message || "Unable to create payment order",
     });
   }
 });
@@ -292,7 +301,6 @@ app.post("/webhook", async (req, res) => {
     const timestamp = req.headers["x-webhook-timestamp"];
     const signature = req.headers["x-webhook-signature"];
 
-    // Test वर किंवा signature headers नसताना 400 येऊ नये म्हणून फक्त headers असल्यास व्हेरिफाय करा
     const hasSignatureHeaders = Boolean(timestamp && signature);
     if (
       hasSignatureHeaders &&
