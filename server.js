@@ -32,7 +32,8 @@ const auth = getAuth();
 // CASHFREE PRODUCTION CONFIG
 const CF_APP_ID = process.env.CASHFREE_APP_ID;
 const CF_SECRET_KEY = process.env.CASHFREE_SECRET_KEY;
-const CF_WEBHOOK_SECRET = process.env.CASHFREE_WEBHOOK_SECRET;
+const CF_WEBHOOK_SECRET =
+  process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY;
 const CF_BASE_URL = "https://api.cashfree.com/pg";
 
 if (!CF_APP_ID || !CF_SECRET_KEY) {
@@ -274,7 +275,7 @@ app.post("/api/create-order", authenticate, async (req, res) => {
 
 // CASHFREE WEBHOOK ENDPOINT
 function verifyCashfreeWebhook(rawBody, timestamp, signature) {
-  if (!CF_WEBHOOK_SECRET || !timestamp || !signature) return false;
+  if (!CF_WEBHOOK_SECRET || !timestamp || !signature || !rawBody) return false;
   const signedPayload = `${timestamp}${rawBody.toString("utf8")}`;
   const expected = crypto
     .createHmac("sha256", CF_WEBHOOK_SECRET)
@@ -291,15 +292,18 @@ app.post("/webhook", async (req, res) => {
     const timestamp = req.headers["x-webhook-timestamp"];
     const signature = req.headers["x-webhook-signature"];
 
-    // Test & Add दरम्यान headers नसतील किंवा secret सेट नसेल तर 400 देऊ नये
-    const hasHeaders = Boolean(timestamp && signature && CF_WEBHOOK_SECRET);
-    if (hasHeaders && !verifyCashfreeWebhook(req.rawBody, timestamp, signature)) {
+    // Test वर किंवा signature headers नसताना 400 येऊ नये म्हणून फक्त headers असल्यास व्हेरिफाय करा
+    const hasSignatureHeaders = Boolean(timestamp && signature);
+    if (
+      hasSignatureHeaders &&
+      !verifyCashfreeWebhook(req.rawBody, timestamp, signature)
+    ) {
       console.warn("Invalid Cashfree webhook signature");
       return res.status(400).send("Invalid webhook signature");
     }
 
     const eventType = req.body?.type;
-        const orderId = req.body?.data?.order?.order_id;
+    const orderId = req.body?.data?.order?.order_id;
     const paymentId = String(
       req.body?.data?.payment?.cf_payment_id || orderId || ""
     );
