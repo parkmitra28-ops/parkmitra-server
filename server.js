@@ -2,7 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const Razorpay = require("razorpay");
-const axios = require('axios');
+const axios = require("axios");
 const { initializeApp, cert, getApps } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
@@ -28,9 +28,14 @@ const auth = getAuth();
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
 const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
+const RAZORPAYX_ACCOUNT_NUMBER = process.env.RAZORPAYX_ACCOUNT_NUMBER;
 
 if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   console.error("Razorpay keys missing in Render environment.");
+}
+
+if (!RAZORPAYX_ACCOUNT_NUMBER) {
+  console.warn("RAZORPAYX_ACCOUNT_NUMBER missing in Render environment.");
 }
 
 const razorpay = new Razorpay({
@@ -97,6 +102,113 @@ function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   };
 }
 
+// RAZORPAY WEBHOOK VERIFICATION HELPER
+function verifyRazorpayWebhook(rawBody, signature) {
+  if (!RAZORPAY_WEBHOOK_SECRET || !signature || !rawBody) return false;
+  const expected = crypto
+    .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
+    .update(rawBody)
+    .digest("hex");
+
+  const a = Buffer.from(expected);
+  const b = Buffer.from(String(signature));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// RAZORPAYX PAYOUT HELPERS
+async function createVendorContact(name, email, phone) {
+  const response = await axios.post(
+    "https://api.razorpay.com/v1/contacts",
+    {
+      name: String(name).trim(),
+      email: email ? String(email).trim() : "",
+      contact: String(phone).replace(/\D/g, "").slice(-10),
+      type: "vendor",
+    },
+    {
+      auth: {
+        username: RAZORPAY_KEY_ID,
+        password: RAZORPAY_KEY_SECRET,
+      },
+      headers: {
+        "Content-Type": "application/json",
+      },
+    }
+  );
+  return response.data.id;
+}
+
+async function createFundAccount(
+  contactId,
+  accountType,
+  accountNumber,
+  ifscCode,
+  holderName
+) {
+  const accountDetails =
+    accountType === "vpa"
+      ? { vpa: { address: String(accountNumber).trim() } }
+      : {
+          bank_account: {
+            name: String(holderName || "Vendor").trim(),
+            ifsc: String(ifscCode || "").trim().toUpperCase(),
+            account_number: String(accountNumber).trim(),
+          },
+        };
+
+  const response = await axios.post(
+    "https://api.razorpay.com/v1/fund_accounts",
+    {
+      contact_id: contactId,
+      account_type: accountType,
+      ...accountDetails,
+    },
+    {
+      auth: {
+        username: RAZORPAY_KEY_ID,
+        password: RAZORPAY_KEY_SECRET,
+      },
+      headers: {
+        "Content-Type": "application/json",
+      },
+    }
+  );
+
+  return response.data.id;
+}
+
+async function triggerPayout(fundAccountId, amountInPaise, narration) {
+  if (!RAZORPAYX_ACCOUNT_NUMBER) {
+    throw new Error("RAZORPAYX_ACCOUNT_NUMBER is not configured");
+  }
+
+  const response = await axios.post(
+    "https://api.razorpay.com/v1/payouts",
+    {
+      account_number: RAZORPAYX_ACCOUNT_NUMBER,
+      fund_account_id: fundAccountId,
+      amount: amountInPaise,
+      currency: "INR",
+      mode: "IMPS",
+      purpose: "payout",
+      queue_if_low_balance: true,
+      reference_id: `payout_${Date.now()}`,
+      narration: narration || "Park Mitra Payout",
+    },
+    {
+      auth: {
+        username: RAZORPAY_KEY_ID,
+        password: RAZORPAY_KEY_SECRET,
+      },
+      headers: {
+        "Content-Type": "application/json",
+      },
+    }
+  );
+
+  return response.data.id;
+}
+
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -104,11 +216,11 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Landowner / Vendor नोंदणी (भविष्यातील Automated Payouts साठी Firestore मध्ये सेव्ह)
+// 1) Landowner / Vendor नोंदणी
 app.post("/api/register-vendor", authenticate, async (req, res) => {
   try {
     const uid = req.user.uid;
-    const { name, email, phone, bankAccount, ifsc, upiId } = req.body;
+    const { name, email, phone, bankAccount, ifsc } = req.body;
 
     if (!name || !phone || !bankAccount || !ifsc) {
       return res.status(400).json({
@@ -126,7 +238,6 @@ app.post("/api/register-vendor", authenticate, async (req, res) => {
       phone: String(phone).replace(/\D/g, "").slice(-10),
       bankAccount: String(bankAccount).trim(),
       ifsc: String(ifsc).trim().toUpperCase(),
-      upiId: upiId ? String(upiId).trim() : "",
       payoutStatus: "pending_setup",
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -249,7 +360,7 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       .slice(0, 20)}`;
 
     const rzpOrder = await razorpay.orders.create({
-      amount: breakdown.totalPaise, // Razorpay requires amount in paise
+      amount: breakdown.totalPaise,
       currency: "INR",
       receipt: receiptId,
       notes: {
@@ -306,18 +417,99 @@ app.post("/api/create-order", authenticate, async (req, res) => {
   }
 });
 
-// 3) RAZORPAY WEBHOOK VERIFICATION HELPER
-function verifyRazorpayWebhook(rawBody, signature) {
-  if (!RAZORPAY_WEBHOOK_SECRET || !signature || !rawBody) return false;
-  const expected = crypto
-    .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
-    .update(rawBody)
-    .digest("hex");
+// 3) TRIGGER PAYOUT (AUTHENTICATED)
+app.post("/api/trigger-payout", authenticate, async (req, res) => {
+  try {
+    const {
+      name,
+      email,
+      phone,
+      accountType = "bank_account",
+      accountNumber,
+      ifscCode,
+      amountInPaise,
+      narration,
+      bookingId,
+    } = req.body;
 
-  const a = Buffer.from(expected);
-  const b = Buffer.from(String(signature));
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
+    const amount = Number(amountInPaise);
+    if (
+      !name ||
+      !phone ||
+      !accountNumber ||
+      !Number.isInteger(amount) ||
+      amount <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payout details",
+      });
+    }
+
+    if (accountType === "bank_account" && !ifscCode) {
+      return res.status(400).json({
+        success: false,
+        message: "IFSC code is required for bank_account payouts",
+      });
+    }
+
+    const payoutRef = bookingId
+      ? db.collection("payouts").doc(String(bookingId))
+      : null;
+
+    if (payoutRef) {
+      const existing = await payoutRef.get();
+      if (
+        existing.exists &&
+        ["processed", "processing", "queued"].includes(existing.data()?.status)
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "Payout already initiated for this booking",
+        });
+      }
+    }
+
+    const contactId = await createVendorContact(name, email || "", phone);
+    const fundAccountId = await createFundAccount(
+      contactId,
+      accountType,
+      accountNumber,
+      ifscCode,
+      name
+    );
+    const payoutId = await triggerPayout(
+      fundAccountId,
+      amount,
+      narration || "Park Mitra Payout"
+    );
+
+    if (payoutRef) {
+      await payoutRef.set(
+        {
+          payoutId,
+          status: "processing",
+          amountPaise: amount,
+          initiatedBy: req.user.uid,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "पेआउट यशस्वीरित्या ट्रिगर झाला आहे.",
+      payoutId,
+    });
+  } catch (error) {
+    console.error("Trigger payout error:", error.response?.data || error.message);
+    return res.status(500).json({
+      success: false,
+      error: error.response?.data?.error?.description || error.message,
+    });
+  }
+});
 
 // 4) RAZORPAY WEBHOOK ENDPOINT
 app.post("/webhook", async (req, res) => {
@@ -488,119 +680,3 @@ app.post("/webhook", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
-async function createVendorContact(name, email, phone) {
-  try {
-    const response = await axios.post(
-      'https://api.razorpay.com/v1/contacts',
-      {
-        name,
-        email,
-        contact: phone,
-        type: 'vendor',
-      },
-      {
-        auth: {
-          username: process.env.RAZORPAY_KEY_ID,
-          password: process.env.RAZORPAY_KEY_SECRET,
-        },
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
-    );
-    console.log('Contact ID:', response.data.id);
-    return response.data.id;
-  } catch (error) {
-    console.error('Error creating contact:', error.response?.data || error.message);
-    throw error;
-  }
-}
-async function createFundAccount(contactId, accountType, accountNumber, ifscCode) {
-  try {
-    const accountDetails = accountType === 'vpa' 
-      ? { vpa: { address: accountNumber } } // UPI आयडीसाठी
-      : { bank_account: { name: 'Vendor', ifsc: ifscCode, account_number: accountNumber } };
-
-    const response = await axios.post(
-      'https://api.razorpay.com/v1/fund_accounts',
-      {
-        contact_id: contactId,
-        account_type: accountType,
-        ...accountDetails,
-      },
-      {
-        auth: {
-          username: process.env.RAZORPAY_KEY_ID,
-          password: process.env.RAZORPAY_KEY_SECRET,
-        },
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
-    );
-
-    console.log('Fund Account ID:', response.data.id);
-    return response.data.id;
-  } catch (error) {
-    console.error('Error creating fund account:', error.response?.data || error.message);
-    throw error;
-  }
-}
-async function triggerPayout(fundAccountId, amountInPaise, narration) {
-  try {
-    const response = await axios.post(
-      'https://api.razorpay.com/v1/payouts',
-      {
-        account_number: 'YOUR_RAZORPAY_X_ACCOUNT_NUMBER',
-        fund_account_id: fundAccountId,
-        amount: amountInPaise, // पैसे पैशामध्ये (paise) टाका (उदा. १०० रुपये म्हणजे १००००)
-        currency: 'INR',
-        mode: 'IMPS', // किंवा UPI
-        purpose: 'refund',
-        queue_if_low_balance: true,
-        reference_id: 'Test_Payout_' + Date.now(),
-        narration: narration,
-      },
-      {
-        auth: {
-          username: process.env.RAZORPAY_KEY_ID,
-          password: process.env.RAZORPAY_KEY_SECRET,
-        },
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }
-    );
-    console.log('Payout ID:', response.data.id);
-    return response.data.id;
-  } catch (error) {
-    console.error('Payout failed:', error.response?.data || error.message);
-    throw error;
-  }
-}
-app.post('/api/trigger-payout', async (req, res) => {
-  try {
-    const { name, email, phone, accountType, accountNumber, ifscCode, amountInPaise, narration } = req.body;
-
-    // १. कॉन्टॅक्ट तयार करा
-    const contactId = await createVendorContact(name, email, phone);
-
-    // २. फंड अकाउंट तयार करा
-    const fundAccountId = await createFundAccount(contactId, accountType, accountNumber, ifscCode);
-
-    // ३. पेआउट ट्रिगर करा
-    const payoutId = await triggerPayout(fundAccountId, amountInPaise, narration);
-
-    res.status(200).json({
-      success: true,
-      message: 'पेआउट यशस्वीरित्या ट्रिगर झाला आहे.',
-      payoutId: payoutId,
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      error: error.message,
-    });
-  }
-});
-
