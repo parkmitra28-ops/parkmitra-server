@@ -5,18 +5,13 @@ const fs = require("fs");
 
 const { initializeApp, cert, getApps } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
-const {
-  getFirestore,
-  FieldValue,
-} = require("firebase-admin/firestore");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // FIREBASE
-const serviceAccountPath = fs.existsSync(
-  "/etc/secrets/serviceAccountKey.json"
-)
+const serviceAccountPath = fs.existsSync("/etc/secrets/serviceAccountKey.json")
   ? "/etc/secrets/serviceAccountKey.json"
   : "./serviceAccountKey.json";
 
@@ -63,13 +58,15 @@ async function authenticate(req, res, next) {
         message: "Login required",
       });
     }
-    const token = header.substring(7);
+    const token = header.substring(7).trim();
     req.user = await auth.verifyIdToken(token);
     next();
   } catch (error) {
+    console.error("verifyIdToken failed:", error.code || error.message);
     return res.status(401).json({
       success: false,
       message: "Invalid login token",
+      code: error.code || "auth/invalid-token",
     });
   }
 }
@@ -101,11 +98,76 @@ function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   };
 }
 
+// Easy Split order_splits helper
+async function buildOrderSplits(ownerId, baseAmountRupees) {
+  const ownerSnap = await db.collection("users").doc(ownerId).get();
+  const vendorId = ownerSnap.data()?.cashfreeVendorId;
+  const easySplitEnabled = process.env.CASHFREE_EASY_SPLIT_ENABLED === "true";
+
+  if (!easySplitEnabled || !vendorId) return undefined;
+
+  return [
+    {
+      vendor_id: vendorId,
+      amount: Number(baseAmountRupees.toFixed(2)),
+    },
+  ];
+}
+
 app.get("/", (req, res) => {
   res.json({
     success: true,
     message: "Park मित्रा server is running!",
   });
+});
+
+// 1) Landowner / Vendor नोंदणी (Firestore मध्ये सेव्ह + Easy Split साठी तयार)
+app.post("/api/register-vendor", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { name, email, phone, bankAccount, ifsc, upiId } = req.body;
+
+    if (!name || !phone || !bankAccount || !ifsc) {
+      return res.status(400).json({
+        success: false,
+        message: "name, phone, bankAccount आणि ifsc आवश्यक आहेत",
+      });
+    }
+
+    const vendorId = `vendor_${uid}`;
+    const vendorDoc = {
+      vendorId,
+      ownerId: uid,
+      name: String(name).trim(),
+      email: email ? String(email).trim() : "",
+      phone: String(phone).replace(/\D/g, "").slice(-10),
+      bankAccount: String(bankAccount).trim(),
+      ifsc: String(ifsc).trim().toUpperCase(),
+      upiId: upiId ? String(upiId).trim() : "",
+      easySplitStatus: "pending_activation",
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+
+    await db.collection("vendors").doc(vendorId).set(vendorDoc, { merge: true });
+    await db.collection("users").doc(uid).set(
+      {
+        cashfreeVendorId: vendorId,
+        vendorRegisteredAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return res.json({
+      success: true,
+      vendorId,
+      status: "saved_locally_pending_easysplit",
+    });
+  } catch (error) {
+    console.error("Register vendor error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Vendor नोंदणी अयशस्वी" });
+  }
 });
 
 // CREATE CASHFREE ORDER
@@ -200,39 +262,49 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       });
     }
 
-    const orderId = `order_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const orderId = `order_${crypto
+      .randomUUID()
+      .replace(/-/g, "")
+      .slice(0, 20)}`;
     const amountRupees = Number((breakdown.totalPaise / 100).toFixed(2));
-    const cleanPhone = String(userData.phone || customerPhone).replace(/\D/g, "").slice(-10) || "9999999999";
+    const cleanPhone =
+      String(userData.phone || customerPhone).replace(/\D/g, "").slice(-10) ||
+      "9999999999";
 
-    const cfResponse = await axios.post(
-      `${CF_BASE_URL}/orders`,
-      {
-        order_id: orderId,
-        order_amount: amountRupees,
-        order_currency: "INR",
-        customer_details: {
-          customer_id: uid,
-          customer_name: userData.name || "Park Mitra User",
-          customer_email: userData.email || customerEmail,
-          customer_phone: cleanPhone,
-        },
-        order_meta: {
-          notify_url: "https://parkmitra-server.onrender.com/webhook",
-        },
-        order_note: `${locationId}|${slotId}|${ownerId}|${Boolean(isExit)}`,
+    const orderSplits = !isExit
+      ? await buildOrderSplits(ownerId, breakdown.basePaise / 100)
+      : undefined;
+
+    const payload = {
+      order_id: orderId,
+      order_amount: amountRupees,
+      order_currency: "INR",
+      customer_details: {
+        customer_id: uid,
+        customer_name: userData.name || "Park Mitra User",
+        customer_email: userData.email || customerEmail,
+        customer_phone: cleanPhone,
       },
-      {
-        headers: {
-          "x-client-id": CF_APP_ID,
-          "x-client-secret": CF_SECRET_KEY,
-          "x-api-version": "2023-08-01",
-          "Content-Type": "application/json",
-        },
-      }
-    );
+      order_meta: {
+        notify_url: "https://parkmitra-server.onrender.com/webhook",
+      },
+      order_note: `${locationId}|${slotId}|${ownerId}|${Boolean(isExit)}`,
+    };
+
+    if (orderSplits) {
+      payload.order_splits = orderSplits;
+    }
+
+    const cfResponse = await axios.post(`${CF_BASE_URL}/orders`, payload, {
+      headers: {
+        "x-client-id": CF_APP_ID,
+        "x-client-secret": CF_SECRET_KEY,
+        "x-api-version": "2023-08-01",
+        "Content-Type": "application/json",
+      },
+    });
 
     const cfData = cfResponse.data;
-
     if (!cfData.payment_session_id) {
       throw new Error("Cashfree did not return payment_session_id");
     }
