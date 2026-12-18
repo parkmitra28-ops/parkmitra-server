@@ -1,7 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
-const axios = require("axios");
 const fs = require("fs");
+const Razorpay = require("razorpay");
 
 const { initializeApp, cert, getApps } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
@@ -24,20 +24,19 @@ if (getApps().length === 0) {
 const db = getFirestore();
 const auth = getAuth();
 
-// CASHFREE CONFIG (सध्या SANDBOX; प्रोडक्शनसाठी api.cashfree.com/pg वापरा)
-const CF_ENV = (process.env.CASHFREE_ENV || "SANDBOX").toUpperCase();
-const CF_APP_ID = process.env.CASHFREE_APP_ID;
-const CF_SECRET_KEY = process.env.CASHFREE_SECRET_KEY;
-const CF_WEBHOOK_SECRET =
-  process.env.CASHFREE_WEBHOOK_SECRET || process.env.CASHFREE_SECRET_KEY;
-const CF_BASE_URL =
-  CF_ENV === "PRODUCTION"
-    ? "https://api.cashfree.com/pg"
-    : "https://sandbox.cashfree.com/pg";
+// RAZORPAY CONFIG
+const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
+const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
+const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-if (!CF_APP_ID || !CF_SECRET_KEY) {
-  console.error("Cashfree keys missing in Render environment.");
+if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+  console.error("Razorpay keys missing in Render environment.");
 }
+
+const razorpay = new Razorpay({
+  key_id: RAZORPAY_KEY_ID || "",
+  key_secret: RAZORPAY_KEY_SECRET || "",
+});
 
 // MIDDLEWARE (keep rawBody for webhook signature verification)
 app.use(
@@ -71,7 +70,7 @@ async function authenticate(req, res, next) {
   }
 }
 
-// AMOUNT CALCULATION (ALL AMOUNTS IN PAISE; Cashfree uses rupees)
+// AMOUNT CALCULATION (ALL AMOUNTS IN PAISE; Razorpay also uses paise)
 function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   const platformFee = Math.round(basePaise * 0.02);
   const gatewayFee = Math.round(basePaise * 0.0236);
@@ -98,22 +97,6 @@ function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   };
 }
 
-// Easy Split order_splits helper
-async function buildOrderSplits(ownerId, baseAmountRupees) {
-  const ownerSnap = await db.collection("users").doc(ownerId).get();
-  const vendorId = ownerSnap.data()?.cashfreeVendorId;
-  const easySplitEnabled = process.env.CASHFREE_EASY_SPLIT_ENABLED === "true";
-
-  if (!easySplitEnabled || !vendorId) return undefined;
-
-  return [
-    {
-      vendor_id: vendorId,
-      amount: Number(baseAmountRupees.toFixed(2)),
-    },
-  ];
-}
-
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -121,7 +104,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Landowner / Vendor नोंदणी (Firestore मध्ये सेव्ह + Easy Split साठी तयार)
+// 1) Landowner / Vendor नोंदणी (भविष्यातील Automated Payouts साठी Firestore मध्ये सेव्ह)
 app.post("/api/register-vendor", authenticate, async (req, res) => {
   try {
     const uid = req.user.uid;
@@ -144,14 +127,14 @@ app.post("/api/register-vendor", authenticate, async (req, res) => {
       bankAccount: String(bankAccount).trim(),
       ifsc: String(ifsc).trim().toUpperCase(),
       upiId: upiId ? String(upiId).trim() : "",
-      easySplitStatus: "pending_activation",
+      payoutStatus: "pending_setup",
       updatedAt: FieldValue.serverTimestamp(),
     };
 
     await db.collection("vendors").doc(vendorId).set(vendorDoc, { merge: true });
     await db.collection("users").doc(uid).set(
       {
-        cashfreeVendorId: vendorId,
+        vendorId,
         vendorRegisteredAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -160,7 +143,7 @@ app.post("/api/register-vendor", authenticate, async (req, res) => {
     return res.json({
       success: true,
       vendorId,
-      status: "saved_locally_pending_easysplit",
+      status: "saved_locally",
     });
   } catch (error) {
     console.error("Register vendor error:", error);
@@ -170,7 +153,7 @@ app.post("/api/register-vendor", authenticate, async (req, res) => {
   }
 });
 
-// CREATE CASHFREE ORDER
+// 2) CREATE RAZORPAY ORDER
 app.post("/api/create-order", authenticate, async (req, res) => {
   try {
     const uid = req.user.uid;
@@ -182,8 +165,6 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       baseAmount,
       pointsRequested = 0,
       isExit = false,
-      customerPhone = "9999999999",
-      customerEmail = "user@parkmitra.in",
     } = req.body;
 
     const numericBase = Number(baseAmount);
@@ -262,57 +243,31 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       });
     }
 
-    const orderId = `order_${crypto
+    const receiptId = `rcpt_${crypto
       .randomUUID()
       .replace(/-/g, "")
       .slice(0, 20)}`;
-    const amountRupees = Number((breakdown.totalPaise / 100).toFixed(2));
-    const cleanPhone =
-      String(userData.phone || customerPhone).replace(/\D/g, "").slice(-10) ||
-      "9999999999";
 
-    const orderSplits = !isExit
-      ? await buildOrderSplits(ownerId, breakdown.basePaise / 100)
-      : undefined;
-
-    const payload = {
-      order_id: orderId,
-      order_amount: amountRupees,
-      order_currency: "INR",
-      customer_details: {
-        customer_id: uid,
-        customer_name: userData.name || "Park Mitra User",
-        customer_email: userData.email || customerEmail,
-        customer_phone: cleanPhone,
-      },
-      order_meta: {
-        notify_url: "https://parkmitra-server.onrender.com/webhook",
-      },
-      order_note: `${locationId}|${slotId}|${ownerId}|${Boolean(isExit)}`,
-    };
-
-    if (orderSplits) {
-      payload.order_splits = orderSplits;
-    }
-
-    const cfResponse = await axios.post(`${CF_BASE_URL}/orders`, payload, {
-      headers: {
-        "x-client-id": CF_APP_ID,
-        "x-client-secret": CF_SECRET_KEY,
-        "x-api-version": "2023-08-01",
-        "Content-Type": "application/json",
+    const rzpOrder = await razorpay.orders.create({
+      amount: breakdown.totalPaise, // Razorpay requires amount in paise
+      currency: "INR",
+      receipt: receiptId,
+      notes: {
+        customerId: uid,
+        ownerId,
+        locationId,
+        slotId,
+        isExit: String(Boolean(isExit)),
       },
     });
 
-    const cfData = cfResponse.data;
-    if (!cfData.payment_session_id) {
-      throw new Error("Cashfree did not return payment_session_id");
+    if (!rzpOrder || !rzpOrder.id) {
+      throw new Error("Razorpay did not return order id");
     }
 
-    await db.collection("payment_orders").doc(orderId).set({
-      orderId,
-      cfOrderId: cfData.cf_order_id || null,
-      paymentSessionId: cfData.payment_session_id,
+    await db.collection("payment_orders").doc(rzpOrder.id).set({
+      orderId: rzpOrder.id,
+      receiptId,
       customerId: uid,
       ownerId,
       locationId,
@@ -332,8 +287,8 @@ app.post("/api/create-order", authenticate, async (req, res) => {
 
     return res.json({
       success: true,
-      orderId,
-      paymentSessionId: cfData.payment_session_id,
+      orderId: rzpOrder.id,
+      keyId: RAZORPAY_KEY_ID,
       amount: breakdown.totalPaise,
       currency: "INR",
       baseAmount: breakdown.basePaise,
@@ -343,52 +298,46 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       pointsDiscount: breakdown.pointsDiscount,
     });
   } catch (error) {
-    console.error(
-      "Create Cashfree order error:",
-      error.response?.data || error.message
-    );
+    console.error("Create Razorpay order error:", error);
     return res.status(500).json({
       success: false,
-      message: error.response?.data?.message || "Unable to create payment order",
+      message: error.error?.description || "Unable to create payment order",
     });
   }
 });
 
-// CASHFREE WEBHOOK ENDPOINT
-function verifyCashfreeWebhook(rawBody, timestamp, signature) {
-  if (!CF_WEBHOOK_SECRET || !timestamp || !signature || !rawBody) return false;
-  const signedPayload = `${timestamp}${rawBody.toString("utf8")}`;
+// 3) RAZORPAY WEBHOOK VERIFICATION HELPER
+function verifyRazorpayWebhook(rawBody, signature) {
+  if (!RAZORPAY_WEBHOOK_SECRET || !signature || !rawBody) return false;
   const expected = crypto
-    .createHmac("sha256", CF_WEBHOOK_SECRET)
-    .update(signedPayload)
-    .digest("base64");
+    .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
+    .update(rawBody)
+    .digest("hex");
 
   const a = Buffer.from(expected);
   const b = Buffer.from(String(signature));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// 4) RAZORPAY WEBHOOK ENDPOINT
 app.post("/webhook", async (req, res) => {
   try {
-    const timestamp = req.headers["x-webhook-timestamp"];
-    const signature = req.headers["x-webhook-signature"];
+    const signature = req.headers["x-razorpay-signature"];
 
-    const hasSignatureHeaders = Boolean(timestamp && signature);
-    if (
-      hasSignatureHeaders &&
-      !verifyCashfreeWebhook(req.rawBody, timestamp, signature)
-    ) {
-      console.warn("Invalid Cashfree webhook signature");
+    if (!verifyRazorpayWebhook(req.rawBody, signature)) {
+      console.warn("Invalid Razorpay webhook signature");
       return res.status(400).send("Invalid webhook signature");
     }
 
-    const eventType = req.body?.type;
-    const orderId = req.body?.data?.order?.order_id;
-    const paymentId = String(
-      req.body?.data?.payment?.cf_payment_id || orderId || ""
-    );
+    const eventType = req.body?.event;
+    const paymentEntity = req.body?.payload?.payment?.entity;
+    const orderId = paymentEntity?.order_id;
+    const paymentId = String(paymentEntity?.id || orderId || "");
 
-    if (eventType === "PAYMENT_SUCCESS_WEBHOOK" && orderId) {
+    if (
+      (eventType === "payment.captured" || eventType === "order.paid") &&
+      orderId
+    ) {
       const orderRef = db.collection("payment_orders").doc(orderId);
 
       await db.runTransaction(async (tx) => {
@@ -519,7 +468,7 @@ app.post("/webhook", async (req, res) => {
           completedAt: FieldValue.serverTimestamp(),
         });
       });
-    } else if (eventType === "PAYMENT_FAILED_WEBHOOK" && orderId) {
+    } else if (eventType === "payment.failed" && orderId) {
       await db.collection("payment_orders").doc(orderId).set(
         {
           status: "failed",
@@ -531,7 +480,7 @@ app.post("/webhook", async (req, res) => {
 
     return res.status(200).json({ received: true });
   } catch (error) {
-    console.error("Cashfree webhook error:", error);
+    console.error("Razorpay webhook error:", error);
     return res.status(500).send("Webhook processing failed");
   }
 });
