@@ -2,7 +2,7 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const Razorpay = require("razorpay");
-
+const axios = require('axios');
 const { initializeApp, cert, getApps } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
@@ -488,3 +488,119 @@ app.post("/webhook", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
+async function createVendorContact(name, email, phone) {
+  try {
+    const response = await axios.post(
+      'https://api.razorpay.com/v1/contacts',
+      {
+        name,
+        email,
+        contact: phone,
+        type: 'vendor',
+      },
+      {
+        auth: {
+          username: process.env.RAZORPAY_KEY_ID,
+          password: process.env.RAZORPAY_KEY_SECRET,
+        },
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+    console.log('Contact ID:', response.data.id);
+    return response.data.id;
+  } catch (error) {
+    console.error('Error creating contact:', error.response?.data || error.message);
+    throw error;
+  }
+}
+async function createFundAccount(contactId, accountType, accountNumber, ifscCode) {
+  try {
+    const accountDetails = accountType === 'vpa' 
+      ? { vpa: { address: accountNumber } } // UPI आयडीसाठी
+      : { bank_account: { name: 'Vendor', ifsc: ifscCode, account_number: accountNumber } };
+
+    const response = await axios.post(
+      'https://api.razorpay.com/v1/fund_accounts',
+      {
+        contact_id: contactId,
+        account_type: accountType,
+        ...accountDetails,
+      },
+      {
+        auth: {
+          username: process.env.RAZORPAY_KEY_ID,
+          password: process.env.RAZORPAY_KEY_SECRET,
+        },
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+
+    console.log('Fund Account ID:', response.data.id);
+    return response.data.id;
+  } catch (error) {
+    console.error('Error creating fund account:', error.response?.data || error.message);
+    throw error;
+  }
+}
+async function triggerPayout(fundAccountId, amountInPaise, narration) {
+  try {
+    const response = await axios.post(
+      'https://api.razorpay.com/v1/payouts',
+      {
+        account_number: 'YOUR_RAZORPAY_X_ACCOUNT_NUMBER',
+        fund_account_id: fundAccountId,
+        amount: amountInPaise, // पैसे पैशामध्ये (paise) टाका (उदा. १०० रुपये म्हणजे १००००)
+        currency: 'INR',
+        mode: 'IMPS', // किंवा UPI
+        purpose: 'refund',
+        queue_if_low_balance: true,
+        reference_id: 'Test_Payout_' + Date.now(),
+        narration: narration,
+      },
+      {
+        auth: {
+          username: process.env.RAZORPAY_KEY_ID,
+          password: process.env.RAZORPAY_KEY_SECRET,
+        },
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+    console.log('Payout ID:', response.data.id);
+    return response.data.id;
+  } catch (error) {
+    console.error('Payout failed:', error.response?.data || error.message);
+    throw error;
+  }
+}
+app.post('/api/trigger-payout', async (req, res) => {
+  try {
+    const { name, email, phone, accountType, accountNumber, ifscCode, amountInPaise, narration } = req.body;
+
+    // १. कॉन्टॅक्ट तयार करा
+    const contactId = await createVendorContact(name, email, phone);
+
+    // २. फंड अकाउंट तयार करा
+    const fundAccountId = await createFundAccount(contactId, accountType, accountNumber, ifscCode);
+
+    // ३. पेआउट ट्रिगर करा
+    const payoutId = await triggerPayout(fundAccountId, amountInPaise, narration);
+
+    res.status(200).json({
+      success: true,
+      message: 'पेआउट यशस्वीरित्या ट्रिगर झाला आहे.',
+      payoutId: payoutId,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
