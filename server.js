@@ -12,8 +12,8 @@ const PORT = process.env.PORT || 3000;
 
 // FIREBASE
 const serviceAccountPath = fs.existsSync("/etc/secrets/serviceAccountKey.json")
-  ? "/etc/secrets/serviceAccountKey.json"
-  : "./serviceAccountKey.json";
+    ? "/etc/secrets/serviceAccountKey.json"
+    : "./serviceAccountKey.json";
 
 if (getApps().length === 0) {
   initializeApp({
@@ -34,16 +34,11 @@ if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   console.error("Razorpay keys missing in Render environment.");
 }
 
-if (!RAZORPAYX_ACCOUNT_NUMBER) {
-  console.warn("RAZORPAYX_ACCOUNT_NUMBER missing in Render environment.");
-}
-
 const razorpay = new Razorpay({
   key_id: RAZORPAY_KEY_ID || "",
   key_secret: RAZORPAY_KEY_SECRET || "",
 });
 
-// MIDDLEWARE (keep rawBody for webhook signature verification)
 app.use(
   express.json({
     verify: (req, res, buf) => {
@@ -75,7 +70,7 @@ async function authenticate(req, res, next) {
   }
 }
 
-// AMOUNT CALCULATION (ALL AMOUNTS IN PAISE; Razorpay also uses paise)
+// AMOUNT CALCULATION
 function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   const platformFee = Math.round(basePaise * 0.02);
   const gatewayFee = Math.round(basePaise * 0.0236);
@@ -102,113 +97,158 @@ function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   };
 }
 
-// RAZORPAY WEBHOOK VERIFICATION HELPER
-function verifyRazorpayWebhook(rawBody, signature) {
-  if (!RAZORPAY_WEBHOOK_SECRET || !signature || !rawBody) return false;
-  const expected = crypto
-    .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
-    .update(rawBody)
-    .digest("hex");
+// EXECUTE PAYMENT LOGIC (Reusable for Webhook & Verify-Payment)
+async function processCompletedOrder(orderId, paymentIdOverride) {
+  const orderRef = db.collection("payment_orders").doc(orderId);
 
-  const a = Buffer.from(expected);
-  const b = Buffer.from(String(signature));
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
+  return await db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
+    if (!orderSnap.exists) return;
 
-// RAZORPAYX PAYOUT HELPERS
-async function createVendorContact(name, email, phone) {
-  const response = await axios.post(
-    "https://api.razorpay.com/v1/contacts",
-    {
-      name: String(name).trim(),
-      email: email ? String(email).trim() : "",
-      contact: String(phone).replace(/\D/g, "").slice(-10),
-      type: "vendor",
-    },
-    {
-      auth: {
-        username: RAZORPAY_KEY_ID,
-        password: RAZORPAY_KEY_SECRET,
-      },
-      headers: {
-        "Content-Type": "application/json",
-      },
+    const order = orderSnap.data();
+    if (order.status === "completed") return;
+
+    const paymentId = paymentIdOverride || order.paymentId || orderId;
+
+    const locationRef = db.collection("parking_locations").doc(order.locationId);
+    const slotRef = locationRef.collection("slots").doc(order.slotId);
+    const userRef = db.collection("users").doc(order.customerId);
+    const ownerRef = db.collection("wallets").doc(order.ownerId);
+    const transactionRef = db.collection("transactions").doc(paymentId);
+    const payoutRef = db.collection("payouts").doc(paymentId);
+    const feeRef = db.collection("platform_fees").doc(paymentId);
+
+    const [locationSnap, slotSnap, userSnap, ownerSnap] = await Promise.all([
+      tx.get(locationRef),
+      tx.get(slotRef),
+      tx.get(userRef),
+      tx.get(ownerRef),
+    ]);
+
+    if (!locationSnap.exists || !slotSnap.exists || !userSnap.exists) {
+      return;
     }
-  );
-  return response.data.id;
-}
 
-async function createFundAccount(
-  contactId,
-  accountType,
-  accountNumber,
-  ifscCode,
-  holderName
-) {
-  const accountDetails =
-    accountType === "vpa"
-      ? { vpa: { address: String(accountNumber).trim() } }
-      : {
-          bank_account: {
-            name: String(holderName || "Vendor").trim(),
-            ifsc: String(ifscCode || "").trim().toUpperCase(),
-            account_number: String(accountNumber).trim(),
-          },
-        };
+    const location = locationSnap.data() || {};
+    const currentAvailableSlots = Number(location.availableSlots || 0);
+    const ownerBalance = Number(ownerSnap.data()?.balance || 0);
 
-  const response = await axios.post(
-    "https://api.razorpay.com/v1/fund_accounts",
-    {
-      contact_id: contactId,
-      account_type: accountType,
-      ...accountDetails,
-    },
-    {
-      auth: {
-        username: RAZORPAY_KEY_ID,
-        password: RAZORPAY_KEY_SECRET,
-      },
-      headers: {
-        "Content-Type": "application/json",
-      },
+    // Points deduction
+    if (Number(order.pointsUsed || 0) > 0) {
+      tx.update(userRef, {
+        points: FieldValue.increment(-Number(order.pointsUsed)),
+      });
     }
-  );
 
-  return response.data.id;
-}
+    // Owner wallet & Slot state updates
+    if (!order.isExit) {
+      // First booking
+      tx.set(
+        ownerRef,
+        {
+          balance: ownerBalance + Number(order.basePaise) / 100,
+          ownerId: order.ownerId,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
 
-async function triggerPayout(fundAccountId, amountInPaise, narration) {
-  if (!RAZORPAYX_ACCOUNT_NUMBER) {
-    throw new Error("RAZORPAYX_ACCOUNT_NUMBER is not configured");
-  }
+      tx.set(payoutRef, {
+        ownerId: order.ownerId,
+        customerId: order.customerId,
+        paymentId,
+        baseAmount: Number(order.basePaise) / 100,
+        status: "wallet_credited",
+        createdAt: FieldValue.serverTimestamp(),
+      });
 
-  const response = await axios.post(
-    "https://api.razorpay.com/v1/payouts",
-    {
-      account_number: RAZORPAYX_ACCOUNT_NUMBER,
-      fund_account_id: fundAccountId,
-      amount: amountInPaise,
-      currency: "INR",
-      mode: "IMPS",
-      purpose: "payout",
-      queue_if_low_balance: true,
-      reference_id: `payout_${Date.now()}`,
-      narration: narration || "Park Mitra Payout",
-    },
-    {
-      auth: {
-        username: RAZORPAY_KEY_ID,
-        password: RAZORPAY_KEY_SECRET,
-      },
-      headers: {
-        "Content-Type": "application/json",
-      },
+      tx.update(slotRef, {
+        isBooked: true,
+        isPaymentPending: false,
+        vehicle: order.vehicleNumber,
+        bookedAt: FieldValue.serverTimestamp(),
+        bookedHours: order.duration,
+        bookedBy: order.customerId,
+        paymentId,
+        paidAmount: Number(order.totalPaise) / 100,
+        lastBaseAmount: Number(order.basePaise) / 100,
+        lastPlatformFee: Number(order.platformFeePaise) / 100,
+        lastGatewayFee: Number(order.gatewayFeePaise) / 100,
+        lastPointsUsed: Number(order.pointsUsed || 0),
+        lastPointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
+        lastTotalPaid: Number(order.totalPaise) / 100,
+        ownerId: order.ownerId,
+      });
+
+      tx.update(locationRef, {
+        availableSlots: Math.max(0, currentAvailableSlots - 1),
+      });
+    } else {
+      // OVERSTAY / EXIT PAYMENT
+      tx.set(
+        ownerRef,
+        {
+          balance: ownerBalance + Number(order.basePaise) / 100,
+          ownerId: order.ownerId,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      tx.update(slotRef, {
+        isBooked: false,
+        isPaymentPending: false,
+        vehicle: "",
+        bookedAt: null,
+        bookedHours: 0,
+        bookedBy: null,
+        paymentId: null,
+        paidAmount: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.update(locationRef, {
+        availableSlots: currentAvailableSlots + 1,
+      });
     }
-  );
 
-  return response.data.id;
+    // Transaction & Fee recording
+    tx.set(transactionRef, {
+      paymentId,
+      orderId,
+      customerId: order.customerId,
+      ownerId: order.ownerId,
+      locationId: order.locationId,
+      slotId: order.slotId,
+      baseAmount: Number(order.basePaise) / 100,
+      platformFee: Number(order.platformFeePaise) / 100,
+      gatewayFee: Number(order.gatewayFeePaise) / 100,
+      pointsUsed: Number(order.pointsUsed || 0),
+      pointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
+      totalPaid: Number(order.totalPaise) / 100,
+      type: order.isExit ? "exit" : "booking",
+      status: "completed",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(feeRef, {
+      paymentId,
+      platformFee: Number(order.platformFeePaise) / 100,
+      gatewayFee: Number(order.gatewayFeePaise) / 100,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.update(orderRef, {
+      status: "completed",
+      paymentId,
+      completedAt: FieldValue.serverTimestamp(),
+    });
+
+    return paymentId;
+  });
 }
 
+// ROUTES
 app.get("/", (req, res) => {
   res.json({
     success: true,
@@ -216,55 +256,7 @@ app.get("/", (req, res) => {
   });
 });
 
-// 1) Landowner / Vendor नोंदणी
-app.post("/api/register-vendor", authenticate, async (req, res) => {
-  try {
-    const uid = req.user.uid;
-    const { name, email, phone, bankAccount, ifsc } = req.body;
-
-    if (!name || !phone || !bankAccount || !ifsc) {
-      return res.status(400).json({
-        success: false,
-        message: "name, phone, bankAccount आणि ifsc आवश्यक आहेत",
-      });
-    }
-
-    const vendorId = `vendor_${uid}`;
-    const vendorDoc = {
-      vendorId,
-      ownerId: uid,
-      name: String(name).trim(),
-      email: email ? String(email).trim() : "",
-      phone: String(phone).replace(/\D/g, "").slice(-10),
-      bankAccount: String(bankAccount).trim(),
-      ifsc: String(ifsc).trim().toUpperCase(),
-      payoutStatus: "pending_setup",
-      updatedAt: FieldValue.serverTimestamp(),
-    };
-
-    await db.collection("vendors").doc(vendorId).set(vendorDoc, { merge: true });
-    await db.collection("users").doc(uid).set(
-      {
-        vendorId,
-        vendorRegisteredAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    return res.json({
-      success: true,
-      vendorId,
-      status: "saved_locally",
-    });
-  } catch (error) {
-    console.error("Register vendor error:", error);
-    return res
-      .status(500)
-      .json({ success: false, message: "Vendor नोंदणी अयशस्वी" });
-  }
-});
-
-// 2) CREATE RAZORPAY ORDER
+// 1) CREATE RAZORPAY ORDER
 app.post("/api/create-order", authenticate, async (req, res) => {
   try {
     const uid = req.user.uid;
@@ -321,13 +313,6 @@ app.post("/api/create-order", authenticate, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Parking owner not found",
-      });
-    }
-
-    if (isExit && ownerId !== uid) {
-      return res.status(403).json({
-        success: false,
-        message: "Only the parking owner can complete exit payment",
       });
     }
 
@@ -417,249 +402,76 @@ app.post("/api/create-order", authenticate, async (req, res) => {
   }
 });
 
-// 3) TRIGGER PAYOUT (AUTHENTICATED)
-app.post("/api/trigger-payout", authenticate, async (req, res) => {
+// 2) NEW: VERIFY PAYMENT ENDPOINT (Called from Flutter)
+app.post("/api/verify-payment", authenticate, async (req, res) => {
   try {
-    const {
-      name,
-      email,
-      phone,
-      accountType = "bank_account",
-      accountNumber,
-      ifscCode,
-      amountInPaise,
-      narration,
-      bookingId,
-    } = req.body;
+    const { orderId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    const effectiveOrderId = orderId || razorpay_order_id;
 
-    const amount = Number(amountInPaise);
-    if (
-      !name ||
-      !phone ||
-      !accountNumber ||
-      !Number.isInteger(amount) ||
-      amount <= 0
-    ) {
+    if (!effectiveOrderId || !razorpay_payment_id) {
       return res.status(400).json({
         success: false,
-        message: "Invalid payout details",
+        message: "Missing orderId or paymentId",
       });
     }
 
-    if (accountType === "bank_account" && !ifscCode) {
-      return res.status(400).json({
-        success: false,
-        message: "IFSC code is required for bank_account payouts",
-      });
-    }
-
-    const payoutRef = bookingId
-      ? db.collection("payouts").doc(String(bookingId))
-      : null;
-
-    if (payoutRef) {
-      const existing = await payoutRef.get();
-      if (
-        existing.exists &&
-        ["processed", "processing", "queued"].includes(existing.data()?.status)
-      ) {
-        return res.status(409).json({
+    // Verify signature if secret is available
+    if (RAZORPAY_KEY_SECRET && razorpay_signature && razorpay_order_id) {
+      const hmac = crypto.createHmac("sha256", RAZORPAY_KEY_SECRET);
+      hmac.update(`${razorpay_order_id}|${razorpay_payment_id}`);
+      const expectedSignature = hmac.digest("hex");
+      if (expectedSignature !== razorpay_signature) {
+        return res.status(400).json({
           success: false,
-          message: "Payout already initiated for this booking",
+          message: "Invalid Razorpay signature",
         });
       }
     }
 
-    const contactId = await createVendorContact(name, email || "", phone);
-    const fundAccountId = await createFundAccount(
-      contactId,
-      accountType,
-      accountNumber,
-      ifscCode,
-      name
-    );
-    const payoutId = await triggerPayout(
-      fundAccountId,
-      amount,
-      narration || "Park Mitra Payout"
-    );
-
-    if (payoutRef) {
-      await payoutRef.set(
-        {
-          payoutId,
-          status: "processing",
-          amountPaise: amount,
-          initiatedBy: req.user.uid,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-    }
+    // Process Firestore updates safely (Idempotent)
+    const transactionId = await processCompletedOrder(effectiveOrderId, razorpay_payment_id);
 
     return res.status(200).json({
       success: true,
-      message: "पेआउट यशस्वीरित्या ट्रिगर झाला आहे.",
-      payoutId,
+      message: "पैसे यशस्वीरित्या व्हेरिफाय झाले आहेत.",
+      transactionId: transactionId || razorpay_payment_id,
     });
   } catch (error) {
-    console.error("Trigger payout error:", error.response?.data || error.message);
+    console.error("Verify payment error:", error);
     return res.status(500).json({
       success: false,
-      error: error.response?.data?.error?.description || error.message,
+      message: "Payment verification failed",
     });
   }
 });
 
-// 4) RAZORPAY WEBHOOK ENDPOINT
+// 3) RAZORPAY WEBHOOK ENDPOINT
 app.post("/webhook", async (req, res) => {
   try {
     const signature = req.headers["x-razorpay-signature"];
 
-    if (!verifyRazorpayWebhook(req.rawBody, signature)) {
-      console.warn("Invalid Razorpay webhook signature");
-      return res.status(400).send("Invalid webhook signature");
+    if (RAZORPAY_WEBHOOK_SECRET) {
+      const expected = crypto
+        .createHmac("sha256", RAZORPAY_WEBHOOK_SECRET)
+        .update(req.rawBody)
+        .digest("hex");
+
+      const a = Buffer.from(expected);
+      const b = Buffer.from(String(signature));
+      if (!crypto.timingSafeEqual(a, b)) {
+        return res.status(400).send("Invalid webhook signature");
+      }
     }
 
     const eventType = req.body?.event;
     const paymentEntity = req.body?.payload?.payment?.entity;
     const orderId = paymentEntity?.order_id;
-    const paymentId = String(paymentEntity?.id || orderId || "");
 
     if (
       (eventType === "payment.captured" || eventType === "order.paid") &&
       orderId
     ) {
-      const orderRef = db.collection("payment_orders").doc(orderId);
-
-      await db.runTransaction(async (tx) => {
-        const orderSnap = await tx.get(orderRef);
-        if (!orderSnap.exists) return;
-
-        const order = orderSnap.data();
-        if (order.status === "completed") return;
-
-        const locationRef = db
-          .collection("parking_locations")
-          .doc(order.locationId);
-        const slotRef = locationRef.collection("slots").doc(order.slotId);
-        const userRef = db.collection("users").doc(order.customerId);
-        const ownerRef = db.collection("wallets").doc(order.ownerId);
-        const transactionRef = db.collection("transactions").doc(paymentId);
-        const payoutRef = db.collection("payouts").doc(paymentId);
-        const feeRef = db.collection("platform_fees").doc(paymentId);
-
-        const [locationSnap, slotSnap, userSnap, ownerSnap] =
-          await Promise.all([
-            tx.get(locationRef),
-            tx.get(slotRef),
-            tx.get(userRef),
-            tx.get(ownerRef),
-          ]);
-
-        if (!locationSnap.exists || !slotSnap.exists || !userSnap.exists) {
-          return;
-        }
-
-        const location = locationSnap.data() || {};
-        const currentAvailableSlots = Number(location.availableSlots || 0);
-        const ownerBalance = Number(ownerSnap.data()?.balance || 0);
-
-        if (Number(order.pointsUsed || 0) > 0) {
-          tx.update(userRef, {
-            points: FieldValue.increment(-Number(order.pointsUsed)),
-          });
-        }
-
-        if (!order.isExit) {
-          tx.set(
-            ownerRef,
-            {
-              balance: ownerBalance + Number(order.basePaise) / 100,
-              ownerId: order.ownerId,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          );
-
-          tx.set(payoutRef, {
-            ownerId: order.ownerId,
-            customerId: order.customerId,
-            paymentId,
-            baseAmount: Number(order.basePaise) / 100,
-            status: "wallet_credited",
-            createdAt: FieldValue.serverTimestamp(),
-          });
-
-          tx.update(slotRef, {
-            isBooked: true,
-            isPaymentPending: false,
-            vehicle: order.vehicleNumber,
-            bookedAt: FieldValue.serverTimestamp(),
-            bookedHours: order.duration,
-            bookedBy: order.customerId,
-            paymentId,
-            paidAmount: Number(order.totalPaise) / 100,
-            lastBaseAmount: Number(order.basePaise) / 100,
-            lastPlatformFee: Number(order.platformFeePaise) / 100,
-            lastGatewayFee: Number(order.gatewayFeePaise) / 100,
-            lastPointsUsed: Number(order.pointsUsed || 0),
-            lastPointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
-            lastTotalPaid: Number(order.totalPaise) / 100,
-            ownerId: order.ownerId,
-          });
-
-          tx.update(locationRef, {
-            availableSlots: Math.max(0, currentAvailableSlots - 1),
-          });
-        } else {
-          tx.update(slotRef, {
-            isBooked: false,
-            isPaymentPending: false,
-            vehicle: "",
-            bookedAt: null,
-            bookedHours: 0,
-            bookedBy: null,
-            paymentId: null,
-            paidAmount: 0,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          tx.update(locationRef, {
-            availableSlots: currentAvailableSlots + 1,
-          });
-        }
-
-        tx.set(transactionRef, {
-          paymentId,
-          orderId,
-          customerId: order.customerId,
-          ownerId: order.ownerId,
-          locationId: order.locationId,
-          slotId: order.slotId,
-          baseAmount: Number(order.basePaise) / 100,
-          platformFee: Number(order.platformFeePaise) / 100,
-          gatewayFee: Number(order.gatewayFeePaise) / 100,
-          pointsUsed: Number(order.pointsUsed || 0),
-          pointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
-          totalPaid: Number(order.totalPaise) / 100,
-          status: "completed",
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.set(feeRef, {
-          paymentId,
-          platformFee: Number(order.platformFeePaise) / 100,
-          gatewayFee: Number(order.gatewayFeePaise) / 100,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.update(orderRef, {
-          status: "completed",
-          paymentId,
-          completedAt: FieldValue.serverTimestamp(),
-        });
-      });
+      await processCompletedOrder(orderId, paymentEntity?.id);
     } else if (eventType === "payment.failed" && orderId) {
       await db.collection("payment_orders").doc(orderId).set(
         {
