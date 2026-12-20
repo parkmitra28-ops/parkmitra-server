@@ -2,18 +2,16 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const Razorpay = require("razorpay");
-const axios = require("axios");
 const { initializeApp, cert, getApps } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
-const { recordEarning, createSettlementBatch, markSettlementPaid } = require("./ledgerService");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // FIREBASE
 const serviceAccountPath = fs.existsSync("/etc/secrets/serviceAccountKey.json")
-    ? "/etc/secrets/serviceAccountKey.json"
-    : "./serviceAccountKey.json";
+  ? "/etc/secrets/serviceAccountKey.json"
+  : "./serviceAccountKey.json";
 
 if (getApps().length === 0) {
   initializeApp({
@@ -28,7 +26,6 @@ const auth = getAuth();
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
 const RAZORPAY_WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
-const RAZORPAYX_ACCOUNT_NUMBER = process.env.RAZORPAYX_ACCOUNT_NUMBER;
 
 if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
   console.error("Razorpay keys missing in Render environment.");
@@ -68,6 +65,40 @@ async function authenticate(req, res, next) {
       code: error.code || "auth/invalid-token",
     });
   }
+}
+
+// EXIT OVERSTAY CHECK (Grace period in minutes, default 0)
+function evaluateExitWindow(slotData, graceMinutes = 0) {
+  const bookedAtTs = slotData?.bookedAt;
+  const bookedHours = Number(slotData?.bookedHours || 0);
+
+  if (!bookedAtTs || bookedHours <= 0) {
+    return { isOverstay: false, allowedNormalExit: true };
+  }
+
+  const bookedAtDate =
+    typeof bookedAtTs.toDate === "function"
+      ? bookedAtTs.toDate()
+      : new Date(bookedAtTs);
+
+  if (Number.isNaN(bookedAtDate.getTime())) {
+    return { isOverstay: false, allowedNormalExit: true };
+  }
+
+  const allowedUntilMs =
+    bookedAtDate.getTime() +
+    bookedHours * 60 * 60 * 1000 +
+    graceMinutes * 60 * 1000;
+  const nowMs = Date.now();
+  const isOverstay = nowMs > allowedUntilMs;
+
+  return {
+    isOverstay,
+    allowedNormalExit: !isOverstay,
+    overdueMinutes: isOverstay
+      ? Math.ceil((nowMs - allowedUntilMs) / 60000)
+      : 0,
+  };
 }
 
 // AMOUNT CALCULATION
@@ -256,6 +287,81 @@ app.get("/", (req, res) => {
   });
 });
 
+// 0) GUARD: NORMAL EXIT (Blocks if booked time exceeded)
+app.post("/api/normal-exit", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { locationId, slotId } = req.body;
+
+    if (!locationId || !slotId) {
+      return res.status(400).json({
+        success: false,
+        message: "locationId and slotId are required",
+      });
+    }
+
+    const locationRef = db.collection("parking_locations").doc(locationId);
+    const slotRef = locationRef.collection("slots").doc(slotId);
+
+    const result = await db.runTransaction(async (tx) => {
+      const [locationSnap, slotSnap] = await Promise.all([
+        tx.get(locationRef),
+        tx.get(slotRef),
+      ]);
+
+      if (!locationSnap.exists || !slotSnap.exists) {
+        return { code: 404, body: { success: false, message: "Slot not found" } };
+      }
+
+      const slot = slotSnap.data() || {};
+      if (slot.bookedBy && slot.bookedBy !== uid) {
+        return { code: 403, body: { success: false, message: "Unauthorized exit" } };
+      }
+
+      const exitCheck = evaluateExitWindow(slot, 0);
+      if (exitCheck.isOverstay) {
+        tx.update(slotRef, { isPaymentPending: true });
+        return {
+          code: 409,
+          body: {
+            success: false,
+            requirePayExit: true,
+            overdueMinutes: exitCheck.overdueMinutes,
+            message: "Booking time exceeded. Pay Exit is required.",
+          },
+        };
+      }
+
+      const currentAvailableSlots = Number(locationSnap.data()?.availableSlots || 0);
+      tx.update(slotRef, {
+        isBooked: false,
+        isPaymentPending: false,
+        vehicle: "",
+        bookedAt: null,
+        bookedHours: 0,
+        bookedBy: null,
+        paymentId: null,
+        paidAmount: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.update(locationRef, {
+        availableSlots: currentAvailableSlots + 1,
+      });
+
+      return { code: 200, body: { success: true, message: "Normal exit completed" } };
+    });
+
+    return res.status(result.code).json(result.body);
+  } catch (error) {
+    console.error("Normal exit error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to process normal exit",
+    });
+  }
+});
+
 // 1) CREATE RAZORPAY ORDER
 app.post("/api/create-order", authenticate, async (req, res) => {
   try {
@@ -321,6 +427,16 @@ app.post("/api/create-order", authenticate, async (req, res) => {
         success: false,
         message: "This parking slot is already booked",
       });
+    }
+
+    if (isExit) {
+      const exitCheck = evaluateExitWindow(slot, 0);
+      if (!exitCheck.isOverstay) {
+        return res.status(400).json({
+          success: false,
+          message: "Booking time has not expired yet. Use Normal Exit.",
+        });
+      }
     }
 
     const userData = userSnap.data() || {};
@@ -488,7 +604,61 @@ app.post("/webhook", async (req, res) => {
     return res.status(500).send("Webhook processing failed");
   }
 });
+app.post("/api/register-landowner-bank", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const {
+      accountHolderName,
+      accountNumber,
+      confirmAccountNumber,
+      ifscCode,
+      panNumber,
+    } = req.body;
 
+    if (!accountHolderName || !accountNumber || !ifscCode || !panNumber) {
+      return res.status(400).json({
+        success: false,
+        message: "All bank details are required",
+      });
+    }
+
+    if (
+      confirmAccountNumber &&
+      String(accountNumber).trim() !== String(confirmAccountNumber).trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Account numbers do not match",
+      });
+    }
+
+    await db
+      .collection("landowner_bank_details")
+      .doc(uid)
+      .set(
+        {
+          ownerId: uid,
+          accountHolderName: String(accountHolderName).trim(),
+          accountNumber: String(accountNumber).trim(),
+          ifscCode: String(ifscCode).trim().toUpperCase(),
+          panNumber: String(panNumber).trim().toUpperCase(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+    return res.status(200).json({
+      success: true,
+      message: "Bank details saved successfully",
+    });
+  } catch (error) {
+    console.error("Register landowner bank error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to save bank details",
+    });
+  }
+});
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
