@@ -24,7 +24,7 @@ const PORT = process.env.PORT || 3000;
 // =====================================================
 
 // Firebase Admin UID येथे टाका.
-const ADMIN_UID = "7KCWlUiUrQeapXEt11odiYcxuXu1";
+const ADMIN_UID = process.env.ADMIN_UID;
 
 // =====================================================
 // FIREBASE CONFIGURATION
