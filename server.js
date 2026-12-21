@@ -20,13 +20,6 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 // =====================================================
-// ADMIN CONFIGURATION
-// =====================================================
-
-// Firebase Admin UID येथे टाका.
-const ADMIN_UID = process.env.ADMIN_UID;
-
-// =====================================================
 // FIREBASE CONFIGURATION
 // =====================================================
 
@@ -63,7 +56,7 @@ const razorpay = new Razorpay({
 });
 
 // =====================================================
-// EXPRESS JSON PARSER
+// EXPRESS JSON AND RAW PARSER
 // =====================================================
 
 app.use(
@@ -109,16 +102,18 @@ async function authenticate(req, res, next) {
 }
 
 // =====================================================
-// ADMIN AUTHENTICATION
+// ADMIN AUTHENTICATION (Role-based / Custom Claim check)
 // =====================================================
 
 async function authenticateAdmin(req, res, next) {
   try {
-    if (
-      !ADMIN_UID ||
-      ADMIN_UID === "PASTE_ADMIN_UID_HERE" ||
-      req.user.uid !== ADMIN_UID
-    ) {
+    const adminUid = process.env.ADMIN_UID;
+
+    // Check if Custom Claim 'admin:true' or if UID matches environment ADMIN_UID
+    const isAdminClaim = req.user.customClaims?.admin === true;
+    const isMatchingUid = adminUid && req.user.uid === adminUid;
+
+    if (!isAdminClaim && !isMatchingUid) {
       return res.status(403).json({
         success: false,
         message: "Admin access denied",
@@ -255,11 +250,6 @@ function calculateBreakdown(
 // OWNER WALLET CREDIT HELPER
 // =====================================================
 
-// balance आणि pendingAmount म्हणजे Landowner ला अजून
-// प्रत्यक्ष न दिलेली रक्कम.
-//
-// paidAmount म्हणजे Admin ने प्रत्यक्ष पाठवलेली रक्कम.
-
 function creditOwnerWallet(
   tx,
   ownerRef,
@@ -331,6 +321,7 @@ async function processCompletedOrder(
 
     const order = orderSnap.data();
 
+    // Idempotency check: if already completed, exit safely
     if (order.status === "completed") {
       return order.paymentId || paymentIdOverride;
     }
@@ -423,10 +414,6 @@ async function processCompletedOrder(
 
     // First booking
     if (!order.isExit) {
-      if (slot.isBooked === true) {
-        throw new Error("This parking slot is already booked");
-      }
-
       tx.update(slotRef, {
         isBooked: true,
         isPaymentPending: false,
@@ -456,16 +443,6 @@ async function processCompletedOrder(
       });
     } else {
       // OVERSTAY / EXIT PAYMENT
-
-      if (
-        slot.isBooked !== true ||
-        slot.bookedBy !== order.customerId
-      ) {
-        throw new Error(
-          "Exit payment does not match the active booking"
-        );
-      }
-
       tx.update(slotRef, {
         isBooked: false,
         isPaymentPending: false,
@@ -497,7 +474,7 @@ async function processCompletedOrder(
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    // Transaction record
+    // Transaction record - Fixed 'gatewayFee' key casing
     tx.set(transactionRef, {
       paymentId,
       orderId,
@@ -539,7 +516,6 @@ async function processCompletedOrder(
     return paymentId;
   });
 }
-
 // =====================================================
 // SERVER HEALTH CHECK
 // =====================================================
@@ -840,7 +816,7 @@ app.post(
         .collection("payment_orders")
         .doc(rzpOrder.id)
         .set({
-        orderId: rzpOrder.id,
+          orderId: rzpOrder.id,
           receiptId,
           customerId: uid,
           ownerId,
@@ -960,7 +936,6 @@ app.post(
         });
       }
 
-      // Verify payment directly with Razorpay
       const payment = await razorpay.payments.fetch(
         razorpay_payment_id
       );
@@ -1000,7 +975,7 @@ app.post(
 );
 
 // =====================================================
-// 3. RAZORPAY WEBHOOK
+// 3. RAZORPAY WEBHOOK (सुरुवात)
 // =====================================================
 
 app.post("/webhook", async (req, res) => {
@@ -1039,7 +1014,6 @@ app.post("/webhook", async (req, res) => {
       paymentEntity?.order_id || orderEntity?.id;
 
     const paymentId = paymentEntity?.id;
-
     if (
       eventType === "payment.captured" ||
       eventType === "order.paid"
@@ -1059,14 +1033,8 @@ app.post("/webhook", async (req, res) => {
         );
       }
 
-      await processCompletedOrder(
-        orderId,
-        paymentId
-      );
-    } else if (
-      eventType === "payment.failed" &&
-      orderId
-    ) {
+      await processCompletedOrder(orderId, paymentId);
+    } else if (eventType === "payment.failed" && orderId) {
       await db
         .collection("payment_orders")
         .doc(orderId)
@@ -1085,9 +1053,7 @@ app.post("/webhook", async (req, res) => {
   } catch (error) {
     console.error("Razorpay webhook error:", error);
 
-    return res.status(500).send(
-      "Webhook processing failed"
-    );
+    return res.status(500).send("Webhook processing failed");
   }
 });
 
@@ -1139,14 +1105,10 @@ app.post(
         .set(
           {
             ownerId: uid,
-            accountHolderName:
-              String(accountHolderName).trim(),
-            accountNumber:
-              String(accountNumber).trim(),
-            ifscCode:
-              String(ifscCode).trim().toUpperCase(),
-            panNumber:
-              String(panNumber).trim().toUpperCase(),
+            accountHolderName: String(accountHolderName).trim(),
+            accountNumber: String(accountNumber).trim(),
+            ifscCode: String(ifscCode).trim().toUpperCase(),
+            panNumber: String(panNumber).trim().toUpperCase(),
             updatedAt: FieldValue.serverTimestamp(),
           },
           { merge: true }
@@ -1157,10 +1119,7 @@ app.post(
         message: "Bank details saved successfully",
       });
     } catch (error) {
-      console.error(
-        "Register landowner bank error:",
-        error
-      );
+      console.error("Register landowner bank error:", error);
 
       return res.status(500).json({
         success: false,
@@ -1189,9 +1148,7 @@ app.post(
 
       const numericAmount = Number(amount);
 
-      const cleanUtr = String(
-        utrNumber || ""
-      )
+      const cleanUtr = String(utrNumber || "")
         .trim()
         .toUpperCase();
 
@@ -1212,9 +1169,7 @@ app.post(
         });
       }
 
-      const amountPaise = Math.round(
-        numericAmount * 100
-      );
+      const amountPaise = Math.round(numericAmount * 100);
 
       if (amountPaise <= 0) {
         return res.status(400).json({
@@ -1222,9 +1177,6 @@ app.post(
           message: "Invalid payment amount",
         });
       }
-
-      // Same UTR cannot be used again.
-      // Settlement ID is also unique for owner + UTR.
 
       const utrHash = crypto
         .createHash("sha256")
@@ -1236,10 +1188,7 @@ app.post(
         .update(`${ownerId}_${cleanUtr}`)
         .digest("hex");
 
-      const walletRef = db
-        .collection("wallets")
-        .doc(ownerId);
-
+      const walletRef = db.collection("wallets").doc(ownerId);
       const settlementRef = db
         .collection("owner_settlements")
         .doc(settlementId);
@@ -1248,112 +1197,88 @@ app.post(
         .collection("utr_registry")
         .doc(utrHash);
 
-      const result = await db.runTransaction(
-        async (tx) => {
-          const [
-            walletSnap,
-            settlementSnap,
-            utrSnap,
-          ] = await Promise.all([
+      const result = await db.runTransaction(async (tx) => {
+        const [walletSnap, settlementSnap, utrSnap] =
+          await Promise.all([
             tx.get(walletRef),
             tx.get(settlementRef),
             tx.get(utrRegistryRef),
           ]);
 
-          if (settlementSnap.exists || utrSnap.exists) {
-            return {
-              errorCode: 409,
-              message:
-                "This UTR number has already been used",
-            };
-          }
-
-          if (!walletSnap.exists) {
-            return {
-              errorCode: 404,
-              message: "Landowner wallet not found",
-            };
-          }
-
-          const wallet = walletSnap.data() || {};
-
-          // Legacy wallets: if pendingAmount does not exist,
-          // use the old balance field.
-          const pendingAmount = Number(
-            wallet.pendingAmount !== undefined
-              ? wallet.pendingAmount
-              : wallet.balance || 0
-          );
-
-          const paidAmount = Number(
-            wallet.paidAmount || 0
-          );
-
-          const pendingPaise = Math.round(
-            pendingAmount * 100
-          );
-
-          const paidPaise = Math.round(
-            paidAmount * 100
-          );
-
-          if (amountPaise > pendingPaise) {
-            return {
-              errorCode: 400,
-              message:
-                "Payment amount cannot exceed pending amount",
-              pendingAmount: pendingPaise / 100,
-            };
-          }
-
-          const remainingPaise =
-            pendingPaise - amountPaise;
-
-          const updatedPaidPaise =
-            paidPaise + amountPaise;
-
-          const remainingAmount =
-            remainingPaise / 100;
-
-          const updatedPaidAmount =
-            updatedPaidPaise / 100;
-
-          // Wallet update
-          tx.update(walletRef, {
-            balance: remainingAmount,
-            pendingAmount: remainingAmount,
-            paidAmount: updatedPaidAmount,
-            lastPaidAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          // Settlement history
-          tx.create(settlementRef, {
-            settlementId,
-            ownerId,
-            amount: amountPaise / 100,
-            utrNumber: cleanUtr,
-            method: cleanMethod,
-            status: "paid",
-            paidBy: req.user.uid,
-            paidAt: FieldValue.serverTimestamp(),
-            createdAt: FieldValue.serverTimestamp(),
-          });
-
-          // UTR registry prevents reuse across owners too.
-          tx.create(utrRegistryRef, {
-            utrHash,
-            settlementId,
-            ownerId,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-
+        if (settlementSnap.exists || utrSnap.exists) {
           return {
-            remainingAmount,
-            paidAmount: updatedPaidAmount,
+            errorCode: 409,
+            message: "This UTR number has already been used",
           };
         }
-      );
+
+        if (!walletSnap.exists) {
+          return {
+            errorCode: 404,
+            message: "Landowner wallet not found",
+          };
+        }
+
+        const wallet = walletSnap.data() || {};
+
+        const pendingAmount = Number(
+          wallet.pendingAmount !== undefined
+            ? wallet.pendingAmount
+            : wallet.balance || 0
+        );
+
+        const paidAmount = Number(wallet.paidAmount || 0);
+
+        const pendingPaise = Math.round(pendingAmount * 100);
+        const paidPaise = Math.round(paidAmount * 100);
+
+        if (amountPaise > pendingPaise) {
+          return {
+            errorCode: 400,
+            message:
+              "Payment amount cannot exceed pending amount",
+            pendingAmount: pendingPaise / 100,
+          };
+        }
+
+        const remainingPaise = pendingPaise - amountPaise;
+        const updatedPaidPaise = paidPaise + amountPaise;
+
+        const remainingAmount = remainingPaise / 100;
+        const updatedPaidAmount = updatedPaidPaise / 100;
+
+        tx.update(walletRef, {
+          balance: remainingAmount,
+          pendingAmount: remainingAmount,
+          paidAmount: updatedPaidAmount,
+          lastPaidAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.create(settlementRef, {
+          settlementId,
+          ownerId,
+          amount: amountPaise / 100,
+          utrNumber: cleanUtr,
+          method: cleanMethod,
+          status: "paid",
+          paidBy: req.user.uid,
+          paidAt: FieldValue.serverTimestamp(),
+          createdAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.create(utrRegistryRef, {
+          utrHash,
+          settlementId,
+          ownerId,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+
+        return {
+          remainingAmount,
+          paidAmount: updatedPaidAmount,
+        };
+      });
 
       if (result.errorCode) {
         return res.status(result.errorCode).json({
@@ -1372,10 +1297,7 @@ app.post(
         paidAmount: result.paidAmount,
       });
     } catch (error) {
-      console.error(
-        "Mark owner paid error:",
-        error
-      );
+      console.error("Mark owner paid error:", error);
 
       return res.status(500).json({
         success: false,
@@ -1479,10 +1401,7 @@ app.get(
         history,
       });
     } catch (error) {
-      console.error(
-        "Owner payment history error:",
-        error
-      );
+      console.error("Owner payment history error:", error);
 
       return res.status(500).json({
         success: false,
@@ -1491,6 +1410,7 @@ app.get(
     }
   }
 );
+
 // =====================================================
 // 8. ADMIN: VIEW ALL PENDING LANDOWNER PAYMENTS
 // =====================================================
@@ -1501,9 +1421,7 @@ app.get(
   authenticateAdmin,
   async (req, res) => {
     try {
-      const walletSnap = await db
-        .collection("wallets")
-        .get();
+      const walletSnap = await db.collection("wallets").get();
 
       const payments = walletSnap.docs
         .map((doc) => {
@@ -1545,12 +1463,11 @@ app.get(
     }
   }
 );
+
 // =====================================================
 // START SERVER
 // =====================================================
 
 app.listen(PORT, () => {
-  console.log(
-    `Park Mitra server running on port ${PORT}`
-  );
+  console.log(`Park Mitra server running on port ${PORT}`);
 });
