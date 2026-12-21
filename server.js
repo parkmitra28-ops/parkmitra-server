@@ -1491,7 +1491,60 @@ app.get(
     }
   }
 );
+// =====================================================
+// 8. ADMIN: VIEW ALL PENDING LANDOWNER PAYMENTS
+// =====================================================
 
+app.get(
+  "/api/admin/pending-owner-payments",
+  authenticate,
+  authenticateAdmin,
+  async (req, res) => {
+    try {
+      const walletSnap = await db
+        .collection("wallets")
+        .get();
+
+      const payments = walletSnap.docs
+        .map((doc) => {
+          const data = doc.data() || {};
+
+          const pendingAmount = Number(
+            data.pendingAmount !== undefined
+              ? data.pendingAmount
+              : data.balance || 0
+          );
+
+          return {
+            ownerId: doc.id,
+            pendingAmount,
+            totalEarned: Number(data.totalEarned || 0),
+            paidAmount: Number(data.paidAmount || 0),
+          };
+        })
+        .filter((item) => item.pendingAmount > 0);
+
+      const totalPending = payments.reduce(
+        (sum, item) => sum + item.pendingAmount,
+        0
+      );
+
+      return res.status(200).json({
+        success: true,
+        count: payments.length,
+        totalPending,
+        payments,
+      });
+    } catch (error) {
+      console.error("Admin pending payments error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to fetch pending payments",
+      });
+    }
+  }
+);
 // =====================================================
 // START SERVER
 // =====================================================
