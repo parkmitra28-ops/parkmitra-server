@@ -130,7 +130,49 @@ async function authenticateAdmin(req, res, next) {
     });
   }
 }
+const adminPinAttempts = new Map();
 
+app.post("/api/verify-admin-pin", authenticate, authenticateAdmin, (req, res) => {
+  const configuredPin = process.env.ADMIN_PIN;
+  const submittedPin = String(req.body?.pin || "");
+  const uid = req.user.uid;
+
+  if (!configuredPin) {
+    return res.status(500).json({
+      success: false,
+      message: "Admin PIN not configured on server",
+    });
+  }
+
+  const record = adminPinAttempts.get(uid) || { count: 0, lockedUntil: 0 };
+  if (Date.now() < record.lockedUntil) {
+    return res.status(429).json({
+      success: false,
+      message: "Too many attempts. Try again later.",
+    });
+  }
+
+  const a = Buffer.from(submittedPin);
+  const b = Buffer.from(String(configuredPin));
+  const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+  if (!isMatch) {
+    record.count += 1;
+    if (record.count >= 5) {
+      record.lockedUntil = Date.now() + 15 * 60 * 1000;
+      record.count = 0;
+    }
+    adminPinAttempts.set(uid, record);
+
+    return res.status(401).json({
+      success: false,
+      message: "Invalid admin PIN",
+    });
+  }
+
+  adminPinAttempts.delete(uid);
+  return res.json({ success: true, verified: true });
+});
 // =====================================================
 // HELPER: SAFE SIGNATURE COMPARISON
 // =====================================================
