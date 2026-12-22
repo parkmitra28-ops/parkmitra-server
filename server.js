@@ -83,16 +83,10 @@ async function authenticate(req, res, next) {
     }
 
     const token = header.substring(7).trim();
-
     req.user = await auth.verifyIdToken(token);
-
     next();
   } catch (error) {
-    console.error(
-      "verifyIdToken failed:",
-      error.code || error.message
-    );
-
+    console.error("verifyIdToken failed:", error.code || error.message);
     return res.status(401).json({
       success: false,
       message: "Invalid login token",
@@ -120,10 +114,7 @@ function safeCompareSignature(expected, received) {
     return false;
   }
 
-  return crypto.timingSafeEqual(
-    expectedBuffer,
-    receivedBuffer
-  );
+  return crypto.timingSafeEqual(expectedBuffer, receivedBuffer);
 }
 
 // =====================================================
@@ -135,10 +126,7 @@ function evaluateExitWindow(slotData, graceMinutes = 0) {
   const bookedHours = Number(slotData?.bookedHours || 0);
 
   if (!bookedAtTs || bookedHours <= 0) {
-    return {
-      isOverstay: false,
-      allowedNormalExit: true,
-    };
+    return { isOverstay: false, allowedNormalExit: true };
   }
 
   const bookedAtDate =
@@ -147,10 +135,7 @@ function evaluateExitWindow(slotData, graceMinutes = 0) {
       : new Date(bookedAtTs);
 
   if (Number.isNaN(bookedAtDate.getTime())) {
-    return {
-      isOverstay: false,
-      allowedNormalExit: true,
-    };
+    return { isOverstay: false, allowedNormalExit: true };
   }
 
   const allowedUntilMs =
@@ -174,37 +159,21 @@ function evaluateExitWindow(slotData, graceMinutes = 0) {
 // AMOUNT CALCULATION
 // =====================================================
 
-function calculateBreakdown(
-  basePaise,
-  availablePoints,
-  requestedPoints
-) {
+function calculateBreakdown(basePaise, availablePoints, requestedPoints) {
   const platformFee = Math.round(basePaise * 0.02);
   const gatewayFee = Math.round(basePaise * 0.0236);
-
   const maximumPoints = basePaise + platformFee;
 
-  const requested = Math.max(
-    0,
-    Math.floor(Number(requestedPoints) || 0)
-  );
-
+  const requested = Math.max(0, Math.floor(Number(requestedPoints) || 0));
   const usablePoints = Math.min(
     requested,
     Math.max(0, Math.floor(Number(availablePoints) || 0)),
     Math.floor(maximumPoints / 100) * 100
   );
 
-  const pointsDiscount =
-    Math.floor(usablePoints / 100) * 100;
-
-  const totalBeforePoints =
-    basePaise + platformFee + gatewayFee;
-
-  const totalAfterPoints = Math.max(
-    0,
-    totalBeforePoints - pointsDiscount
-  );
+  const pointsDiscount = Math.floor(usablePoints / 100) * 100;
+  const totalBeforePoints = basePaise + platformFee + gatewayFee;
+  const totalAfterPoints = Math.max(0, totalBeforePoints - pointsDiscount);
 
   return {
     basePaise,
@@ -220,17 +189,8 @@ function calculateBreakdown(
 // OWNER WALLET CREDIT HELPER
 // =====================================================
 
-function creditOwnerWallet(
-  tx,
-  ownerRef,
-  ownerSnap,
-  ownerId,
-  basePaise
-) {
-  const walletData = ownerSnap.exists
-    ? ownerSnap.data() || {}
-    : {};
-
+function creditOwnerWallet(tx, ownerRef, ownerSnap, ownerId, basePaise) {
+  const walletData = ownerSnap.exists ? ownerSnap.data() || {} : {};
   const baseAmountPaise = Math.round(Number(basePaise));
 
   const existingPendingPaise = Math.round(
@@ -245,22 +205,16 @@ function creditOwnerWallet(
     Number(walletData.totalEarned || 0) * 100
   );
 
-  const newPendingPaise =
-    existingPendingPaise + baseAmountPaise;
-
-  const newEarnedPaise =
-    existingEarnedPaise + baseAmountPaise;
-
-  const pendingRupees = newPendingPaise / 100;
-  const earnedRupees = newEarnedPaise / 100;
+  const newPendingPaise = existingPendingPaise + baseAmountPaise;
+  const newEarnedPaise = existingEarnedPaise + baseAmountPaise;
 
   tx.set(
     ownerRef,
     {
       ownerId,
-      balance: pendingRupees,
-      pendingAmount: pendingRupees,
-      totalEarned: earnedRupees,
+      balance: newPendingPaise / 100,
+      pendingAmount: newPendingPaise / 100,
+      totalEarned: newEarnedPaise / 100,
       paidAmount: Number(walletData.paidAmount || 0),
       updatedAt: FieldValue.serverTimestamp(),
     },
@@ -272,10 +226,7 @@ function creditOwnerWallet(
 // PROCESS COMPLETED PAYMENT
 // =====================================================
 
-async function processCompletedOrder(
-  orderId,
-  paymentIdOverride
-) {
+async function processCompletedOrder(orderId, paymentIdOverride) {
   if (!orderId) {
     throw new Error("Order ID missing");
   }
@@ -284,98 +235,50 @@ async function processCompletedOrder(
 
   return await db.runTransaction(async (tx) => {
     const orderSnap = await tx.get(orderRef);
-
     if (!orderSnap.exists) {
       throw new Error("Payment order not found");
     }
 
     const order = orderSnap.data();
-
     if (order.status === "completed") {
       return order.paymentId || paymentIdOverride;
     }
 
-    const paymentId =
-      paymentIdOverride || order.paymentId || orderId;
+    const paymentId = paymentIdOverride || order.paymentId || orderId;
+    const locationRef = db.collection("parking_locations").doc(order.locationId);
+    const slotRef = locationRef.collection("slots").doc(order.slotId);
+    const userRef = db.collection("users").doc(order.customerId);
+    const ownerRef = db.collection("wallets").doc(order.ownerId);
+    const transactionRef = db.collection("transactions").doc(paymentId);
+    const payoutRef = db.collection("payouts").doc(paymentId);
+    const feeRef = db.collection("platform_fees").doc(paymentId);
 
-    const locationRef = db
-      .collection("parking_locations")
-      .doc(order.locationId);
-
-    const slotRef = locationRef
-      .collection("slots")
-      .doc(order.slotId);
-
-    const userRef = db
-      .collection("users")
-      .doc(order.customerId);
-
-    const ownerRef = db
-      .collection("wallets")
-      .doc(order.ownerId);
-
-    const transactionRef = db
-      .collection("transactions")
-      .doc(paymentId);
-
-    const payoutRef = db
-      .collection("payouts")
-      .doc(paymentId);
-
-    const feeRef = db
-      .collection("platform_fees")
-      .doc(paymentId);
-
-    const [
-      locationSnap,
-      slotSnap,
-      userSnap,
-      ownerSnap,
-    ] = await Promise.all([
+    const [locationSnap, slotSnap, userSnap, ownerSnap] = await Promise.all([
       tx.get(locationRef),
       tx.get(slotRef),
       tx.get(userRef),
       tx.get(ownerRef),
     ]);
 
-    if (
-      !locationSnap.exists ||
-      !slotSnap.exists ||
-      !userSnap.exists
-    ) {
-      throw new Error(
-        "Parking location, slot or customer not found"
-      );
+    if (!locationSnap.exists || !slotSnap.exists || !userSnap.exists) {
+      throw new Error("Parking location, slot or customer not found");
     }
 
     const location = locationSnap.data() || {};
-    const currentAvailableSlots = Number(
-      location.availableSlots || 0
-    );
-
+    const currentAvailableSlots = Number(location.availableSlots || 0);
     const pointsUsed = Number(order.pointsUsed || 0);
 
     if (pointsUsed > 0) {
-      const currentPoints = Number(
-        userSnap.data()?.points || 0
-      );
-
+      const currentPoints = Number(userSnap.data()?.points || 0);
       if (currentPoints < pointsUsed) {
         throw new Error("Insufficient referral points");
       }
-
       tx.update(userRef, {
         points: FieldValue.increment(-pointsUsed),
       });
     }
 
-    creditOwnerWallet(
-      tx,
-      ownerRef,
-      ownerSnap,
-      order.ownerId,
-      order.basePaise
-    );
+    creditOwnerWallet(tx, ownerRef, ownerSnap, order.ownerId, order.basePaise);
 
     if (!order.isExit) {
       tx.update(slotRef, {
@@ -388,22 +291,16 @@ async function processCompletedOrder(
         paymentId,
         paidAmount: Number(order.totalPaise) / 100,
         lastBaseAmount: Number(order.basePaise) / 100,
-        lastPlatformFee:
-          Number(order.platformFeePaise) / 100,
-        lastGatewayFee:
-          Number(order.gatewayFeePaise) / 100,
+        lastPlatformFee: Number(order.platformFeePaise) / 100,
+        lastGatewayFee: Number(order.gatewayFeePaise) / 100,
         lastPointsUsed: pointsUsed,
-        lastPointsDiscount:
-          Number(order.pointsDiscountPaise || 0) / 100,
+        lastPointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
         lastTotalPaid: Number(order.totalPaise) / 100,
         ownerId: order.ownerId,
       });
 
       tx.update(locationRef, {
-        availableSlots: Math.max(
-          0,
-          currentAvailableSlots - 1
-        ),
+        availableSlots: Math.max(0, currentAvailableSlots - 1),
       });
     } else {
       tx.update(slotRef, {
@@ -447,8 +344,7 @@ async function processCompletedOrder(
       platformFee: Number(order.platformFeePaise) / 100,
       gatewayFee: Number(order.gatewayFeePaise) / 100,
       pointsUsed,
-      pointsDiscount:
-        Number(order.pointsDiscountPaise || 0) / 100,
+      pointsDiscount: Number(order.pointsDiscountPaise || 0) / 100,
       totalPaid: Number(order.totalPaise) / 100,
       type: order.isExit ? "exit" : "booking",
       status: "completed",
@@ -459,10 +355,8 @@ async function processCompletedOrder(
       paymentId,
       orderId,
       ownerId: order.ownerId,
-      platformFee:
-        Number(order.platformFeePaise) / 100,
-      gatewayFee:
-        Number(order.gatewayFeePaise) / 100,
+      platformFee: Number(order.platformFeePaise) / 100,
+      gatewayFee: Number(order.gatewayFeePaise) / 100,
       createdAt: FieldValue.serverTimestamp(),
     });
 
@@ -491,448 +385,344 @@ app.get("/", (req, res) => {
 // 0. NORMAL EXIT
 // =====================================================
 
-app.post(
-  "/api/normal-exit",
-  authenticate,
-  async (req, res) => {
-    try {
-      const uid = req.user.uid;
-      const { locationId, slotId } = req.body;
+app.post("/api/normal-exit", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const { locationId, slotId } = req.body;
 
-      if (!locationId || !slotId) {
-        return res.status(400).json({
-          success: false,
-          message: "locationId and slotId are required",
-        });
-      }
-
-      const locationRef = db
-        .collection("parking_locations")
-        .doc(locationId);
-
-      const slotRef = locationRef
-        .collection("slots")
-        .doc(slotId);
-
-      const result = await db.runTransaction(async (tx) => {
-        const [
-          locationSnap,
-          slotSnap,
-        ] = await Promise.all([
-          tx.get(locationRef),
-          tx.get(slotRef),
-        ]);
-
-        if (!locationSnap.exists || !slotSnap.exists) {
-          return {
-            code: 404,
-            body: {
-              success: false,
-              message: "Slot not found",
-            },
-          };
-        }
-
-        const slot = slotSnap.data() || {};
-
-        if (slot.isBooked !== true) {
-          return {
-            code: 400,
-            body: {
-              success: false,
-              message: "This slot is not booked",
-            },
-          };
-        }
-
-        if (slot.bookedBy && slot.bookedBy !== uid) {
-          return {
-            code: 403,
-            body: {
-              success: false,
-              message: "Unauthorized exit",
-            },
-          };
-        }
-
-        const exitCheck = evaluateExitWindow(slot, 0);
-
-        if (exitCheck.isOverstay) {
-          tx.update(slotRef, {
-            isPaymentPending: true,
-          });
-
-          return {
-            code: 409,
-            body: {
-              success: false,
-              requirePayExit: true,
-              overdueMinutes: exitCheck.overdueMinutes,
-              message:
-                "Booking time exceeded. Pay Exit is required.",
-            },
-          };
-        }
-
-        const currentAvailableSlots = Number(
-          locationSnap.data()?.availableSlots || 0
-        );
-
-        tx.update(slotRef, {
-          isBooked: false,
-          isPaymentPending: false,
-          vehicle: "",
-          bookedAt: null,
-          bookedHours: 0,
-          bookedBy: null,
-          paymentId: null,
-          paidAmount: 0,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.update(locationRef, {
-          availableSlots: currentAvailableSlots + 1,
-        });
-
-        return {
-          code: 200,
-          body: {
-            success: true,
-            message: "Normal exit completed",
-          },
-        };
-      });
-
-      return res.status(result.code).json(result.body);
-    } catch (error) {
-      console.error("Normal exit error:", error);
-
-      return res.status(500).json({
+    if (!locationId || !slotId) {
+      return res.status(400).json({
         success: false,
-        message: "Unable to process normal exit",
+        message: "locationId and slotId are required",
       });
     }
+
+    const locationRef = db.collection("parking_locations").doc(locationId);
+    const slotRef = locationRef.collection("slots").doc(slotId);
+
+    const result = await db.runTransaction(async (tx) => {
+      const [locationSnap, slotSnap] = await Promise.all([
+        tx.get(locationRef),
+        tx.get(slotRef),
+      ]);
+
+      if (!locationSnap.exists || !slotSnap.exists) {
+        return { code: 404, body: { success: false, message: "Slot not found" } };
+      }
+
+      const slot = slotSnap.data() || {};
+      if (slot.isBooked !== true) {
+        return { code: 400, body: { success: false, message: "This slot is not booked" } };
+      }
+
+      if (slot.bookedBy && slot.bookedBy !== uid) {
+        return { code: 403, body: { success: false, message: "Unauthorized exit" } };
+      }
+
+      const exitCheck = evaluateExitWindow(slot, 0);
+      if (exitCheck.isOverstay) {
+        tx.update(slotRef, { isPaymentPending: true });
+        return {
+          code: 409,
+          body: {
+            success: false,
+            requirePayExit: true,
+            overdueMinutes: exitCheck.overdueMinutes,
+            message: "Booking time exceeded. Pay Exit is required.",
+          },
+        };
+      }
+
+      const currentAvailableSlots = Number(locationSnap.data()?.availableSlots || 0);
+
+      tx.update(slotRef, {
+        isBooked: false,
+        isPaymentPending: false,
+        vehicle: "",
+        bookedAt: null,
+        bookedHours: 0,
+        bookedBy: null,
+        paymentId: null,
+        paidAmount: 0,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.update(locationRef, {
+        availableSlots: currentAvailableSlots + 1,
+      });
+
+      return { code: 200, body: { success: true, message: "Normal exit completed" } };
+    });
+
+    return res.status(result.code).json(result.body);
+  } catch (error) {
+    console.error("Normal exit error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to process normal exit",
+    });
   }
-);
+});
 
 // =====================================================
 // 1. CREATE RAZORPAY ORDER
 // =====================================================
 
-app.post(
-  "/api/create-order",
-  authenticate,
-  async (req, res) => {
-    try {
-      if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
-        return res.status(503).json({
-          success: false,
-          message: "Payment gateway is not configured",
-        });
-      }
-
-      const uid = req.user.uid;
-
-      const {
-        locationId,
-        slotId,
-        vehicleNumber,
-        duration,
-        baseAmount,
-        pointsRequested = 0,
-        isExit = false,
-      } = req.body;
-
-      const numericBase = Number(baseAmount);
-
-      if (
-        !locationId ||
-        !slotId ||
-        !vehicleNumber ||
-        !duration ||
-        !Number.isFinite(numericBase) ||
-        numericBase <= 0
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid booking details",
-        });
-      }
-
-      const locationRef = db
-        .collection("parking_locations")
-        .doc(locationId);
-
-      const slotRef = locationRef
-        .collection("slots")
-        .doc(slotId);
-
-      const [
-        locationSnap,
-        slotSnap,
-        userSnap,
-      ] = await Promise.all([
-        locationRef.get(),
-        slotRef.get(),
-        db.collection("users").doc(uid).get(),
-      ]);
-
-      if (
-        !locationSnap.exists ||
-        !slotSnap.exists ||
-        !userSnap.exists
-      ) {
-        return res.status(404).json({
-          success: false,
-          message: "Parking location, slot or user not found",
-        });
-      }
-
-      const slot = slotSnap.data() || {};
-      const location = locationSnap.data() || {};
-
-      const ownerId =
-        slot.ownerId ||
-        location.ownerId ||
-        location.userId ||
-        location.createdBy;
-
-      if (!ownerId) {
-        return res.status(400).json({
-          success: false,
-          message: "Parking owner not found",
-        });
-      }
-
-      if (!isExit && slot.isBooked === true) {
-        return res.status(409).json({
-          success: false,
-          message: "This parking slot is already booked",
-        });
-      }
-
-      if (isExit) {
-        if (
-          slot.isBooked !== true ||
-          slot.bookedBy !== uid
-        ) {
-          return res.status(403).json({
-            success: false,
-            message: "No active booking found for this user",
-          });
-        }
-
-        const exitCheck = evaluateExitWindow(slot, 0);
-
-        if (!exitCheck.isOverstay) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Booking time has not expired yet. Use Normal Exit.",
-          });
-        }
-      }
-
-      const userData = userSnap.data() || {};
-      const pointsBalance = Number(userData.points || 0);
-      const basePaise = Math.round(numericBase * 100);
-
-      const breakdown = calculateBreakdown(
-        basePaise,
-        pointsBalance,
-        pointsRequested
-      );
-
-      if (breakdown.totalPaise <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid payment amount",
-        });
-      }
-
-      const receiptId = `rcpt_${crypto
-        .randomUUID()
-        .replace(/-/g, "")
-        .slice(0, 20)}`;
-
-      const rzpOrder = await razorpay.orders.create({
-        amount: breakdown.totalPaise,
-        currency: "INR",
-        receipt: receiptId,
-        notes: {
-          customerId: uid,
-          ownerId,
-          locationId,
-          slotId,
-          isExit: String(Boolean(isExit)),
-        },
-      });
-
-      if (!rzpOrder || !rzpOrder.id) {
-        throw new Error("Razorpay did not return order id");
-      }
-
-      await db
-        .collection("payment_orders")
-        .doc(rzpOrder.id)
-        .set({
-          orderId: rzpOrder.id,
-          receiptId,
-          customerId: uid,
-          ownerId,
-          locationId,
-          slotId,
-          vehicleNumber: String(vehicleNumber).trim(),
-          duration,
-          isExit: Boolean(isExit),
-          basePaise: breakdown.basePaise,
-          platformFeePaise: breakdown.platformFee,
-          gatewayFeePaise: breakdown.gatewayFee,
-          pointsUsed: breakdown.pointsUsed,
-          pointsDiscountPaise: breakdown.pointsDiscount,
-          totalPaise: breakdown.totalPaise,
-          status: "created",
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-      return res.json({
-        success: true,
-        orderId: rzpOrder.id,
-        keyId: RAZORPAY_KEY_ID,
-        amount: breakdown.totalPaise,
-        currency: "INR",
-        baseAmount: breakdown.basePaise,
-        platformFee: breakdown.platformFee,
-        gatewayFee: breakdown.gatewayFee,
-        pointsUsed: breakdown.pointsUsed,
-        pointsDiscount: breakdown.pointsDiscount,
-      });
-    } catch (error) {
-      console.error("Create Razorpay order error:", error);
-
-      return res.status(500).json({
+app.post("/api/create-order", authenticate, async (req, res) => {
+  try {
+    if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
+      return res.status(503).json({
         success: false,
-        message:
-          error.error?.description ||
-          "Unable to create payment order",
+        message: "Payment gateway is not configured",
       });
     }
+
+    const uid = req.user.uid;
+    const {
+      locationId,
+      slotId,
+      vehicleNumber,
+      duration,
+      baseAmount,
+      pointsRequested = 0,
+      isExit = false,
+    } = req.body;
+
+    const numericBase = Number(baseAmount);
+    if (
+      !locationId ||
+      !slotId ||
+      !vehicleNumber ||
+      !duration ||
+      !Number.isFinite(numericBase) ||
+      numericBase <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking details",
+      });
+    }
+
+    const locationRef = db.collection("parking_locations").doc(locationId);
+    const slotRef = locationRef.collection("slots").doc(slotId);
+
+    const [locationSnap, slotSnap, userSnap] = await Promise.all([
+      locationRef.get(),
+      slotRef.get(),
+      db.collection("users").doc(uid).get(),
+    ]);
+
+    if (!locationSnap.exists || !slotSnap.exists || !userSnap.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Parking location, slot or user not found",
+      });
+    }
+
+    const slot = slotSnap.data() || {};
+    const location = locationSnap.data() || {};
+    const ownerId =
+      slot.ownerId || location.ownerId || location.userId || location.createdBy;
+
+    if (!ownerId) {
+      return res.status(400).json({
+        success: false,
+        message: "Parking owner not found",
+      });
+    }
+
+    if (!isExit && slot.isBooked === true) {
+      return res.status(409).json({
+        success: false,
+        message: "This parking slot is already booked",
+      });
+    }
+
+    if (isExit) {
+      if (slot.isBooked !== true || slot.bookedBy !== uid) {
+        return res.status(403).json({
+          success: false,
+          message: "No active booking found for this user",
+        });
+      }
+
+      const exitCheck = evaluateExitWindow(slot, 0);
+      if (!exitCheck.isOverstay) {
+        return res.status(400).json({
+          success: false,
+          message: "Booking time has not expired yet. Use Normal Exit.",
+        });
+      }
+    }
+
+    const userData = userSnap.data() || {};
+    const pointsBalance = Number(userData.points || 0);
+    const basePaise = Math.round(numericBase * 100);
+    const breakdown = calculateBreakdown(basePaise, pointsBalance, pointsRequested);
+
+    if (breakdown.totalPaise <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment amount",
+      });
+    }
+
+    const receiptId = `rcpt_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+    const rzpOrder = await razorpay.orders.create({
+      amount: breakdown.totalPaise,
+      currency: "INR",
+      receipt: receiptId,
+      notes: {
+        customerId: uid,
+        ownerId,
+        locationId,
+        slotId,
+        isExit: String(Boolean(isExit)),
+      },
+    });
+
+    if (!rzpOrder || !rzpOrder.id) {
+      throw new Error("Razorpay did not return order id");
+    }
+
+    await db.collection("payment_orders").doc(rzpOrder.id).set({
+      orderId: rzpOrder.id,
+      receiptId,
+      customerId: uid,
+      ownerId,
+      locationId,
+      slotId,
+      vehicleNumber: String(vehicleNumber).trim(),
+      duration,
+      isExit: Boolean(isExit),
+      basePaise: breakdown.basePaise,
+      platformFeePaise: breakdown.platformFee,
+      gatewayFeePaise: breakdown.gatewayFee,
+      pointsUsed: breakdown.pointsUsed,
+      pointsDiscountPaise: breakdown.pointsDiscount,
+      totalPaise: breakdown.totalPaise,
+      status: "created",
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    return res.json({
+      success: true,
+      orderId: rzpOrder.id,
+      keyId: RAZORPAY_KEY_ID,
+      amount: breakdown.totalPaise,
+      currency: "INR",
+      baseAmount: breakdown.basePaise,
+      platformFee: breakdown.platformFee,
+      gatewayFee: breakdown.gatewayFee,
+      pointsUsed: breakdown.pointsUsed,
+      pointsDiscount: breakdown.pointsDiscount,
+    });
+  } catch (error) {
+    console.error("Create Razorpay order error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.error?.description || "Unable to create payment order",
+    });
   }
-);
+});
 
 // =====================================================
 // 2. VERIFY RAZORPAY PAYMENT
 // =====================================================
 
-app.post(
-  "/api/verify-payment",
-  authenticate,
-  async (req, res) => {
-    try {
-      const {
-        orderId,
-        razorpay_order_id,
-        razorpay_payment_id,
-        razorpay_signature,
-      } = req.body;
+app.post("/api/verify-payment", authenticate, async (req, res) => {
+  try {
+    const {
+      orderId,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    } = req.body;
 
-      const effectiveOrderId = orderId || razorpay_order_id;
+    const effectiveOrderId = orderId || razorpay_order_id;
 
-      if (
-        !effectiveOrderId ||
-        !razorpay_order_id ||
-        !razorpay_payment_id ||
-        !razorpay_signature
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Missing payment verification details",
-        });
-      }
-
-      if (effectiveOrderId !== razorpay_order_id) {
-        return res.status(400).json({
-          success: false,
-          message: "Order ID mismatch",
-        });
-      }
-
-      const expectedSignature = crypto
-        .createHmac("sha256", RAZORPAY_KEY_SECRET)
-        .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-        .digest("hex");
-
-      if (
-        !safeCompareSignature(
-          expectedSignature,
-          razorpay_signature
-        )
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid Razorpay signature",
-        });
-      }
-
-      const orderRef = db
-        .collection("payment_orders")
-        .doc(effectiveOrderId);
-
-      const orderSnap = await orderRef.get();
-
-      if (!orderSnap.exists) {
-        return res.status(404).json({
-          success: false,
-          message: "Payment order not found",
-        });
-      }
-
-      const order = orderSnap.data() || {};
-
-      if (order.customerId !== req.user.uid) {
-        return res.status(403).json({
-          success: false,
-          message: "This payment order does not belong to you",
-        });
-      }
-
-      const payment = await razorpay.payments.fetch(
-        razorpay_payment_id
-      );
-
-      if (
-        payment.order_id !== effectiveOrderId ||
-        payment.status !== "captured" ||
-        Number(payment.amount) !== Number(order.totalPaise) ||
-        payment.currency !== "INR"
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Payment details do not match",
-        });
-      }
-
-      const transactionId = await processCompletedOrder(
-        effectiveOrderId,
-        razorpay_payment_id
-      );
-
-      return res.status(200).json({
-        success: true,
-        message: "पैसे यशस्वीरित्या व्हेरिफाय झाले आहेत.",
-        transactionId:
-          transactionId || razorpay_payment_id,
-      });
-    } catch (error) {
-      console.error("Verify payment error:", error);
-
-      return res.status(500).json({
+    if (
+      !effectiveOrderId ||
+      !razorpay_order_id ||
+      !razorpay_payment_id ||
+      !razorpay_signature
+    ) {
+      return res.status(400).json({
         success: false,
-        message: "Payment verification failed",
+        message: "Missing payment verification details",
       });
     }
+
+    if (effectiveOrderId !== razorpay_order_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Order ID mismatch",
+      });
+    }
+
+    const expectedSignature = crypto
+      .createHmac("sha256", RAZORPAY_KEY_SECRET)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest("hex");
+
+    if (!safeCompareSignature(expectedSignature, razorpay_signature)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Razorpay signature",
+      });
+    }
+
+    const orderRef = db.collection("payment_orders").doc(effectiveOrderId);
+    const orderSnap = await orderRef.get();
+
+    if (!orderSnap.exists) {
+      return res.status(404).json({
+        success: false,
+        message: "Payment order not found",
+      });
+    }
+
+    const order = orderSnap.data() || {};
+    if (order.customerId !== req.user.uid) {
+      return res.status(403).json({
+        success: false,
+        message: "This payment order does not belong to you",
+      });
+    }
+
+    const payment = await razorpay.payments.fetch(razorpay_payment_id);
+
+    if (
+      payment.order_id !== effectiveOrderId ||
+      payment.status !== "captured" ||
+      Number(payment.amount) !== Number(order.totalPaise) ||
+      payment.currency !== "INR"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment details do not match",
+      });
+    }
+
+    const transactionId = await processCompletedOrder(
+      effectiveOrderId,
+      razorpay_payment_id
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "पैसे यशस्वीरित्या व्हेरिफाय झाले आहेत.",
+      transactionId: transactionId || razorpay_payment_id,
+    });
+  } catch (error) {
+    console.error("Verify payment error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Payment verification failed",
+    });
   }
-);
+});
 
 // =====================================================
 // 3. RAZORPAY WEBHOOK
@@ -962,28 +752,20 @@ app.post("/webhook", async (req, res) => {
     const orderId = paymentEntity?.order_id || orderEntity?.id;
     const paymentId = paymentEntity?.id;
 
-    if (
-      eventType === "payment.captured" ||
-      eventType === "order.paid"
-    ) {
+    if (eventType === "payment.captured" || eventType === "order.paid") {
       if (!orderId) {
         return res.status(400).send("Order ID missing in webhook");
       }
-
       if (paymentEntity && paymentEntity.status !== "captured") {
         return res.status(400).send("Payment is not captured");
       }
-
       await processCompletedOrder(orderId, paymentId);
     } else if (eventType === "payment.failed" && orderId) {
       await db
         .collection("payment_orders")
         .doc(orderId)
         .set(
-          {
-            status: "failed",
-            updatedAt: FieldValue.serverTimestamp(),
-          },
+          { status: "failed", updatedAt: FieldValue.serverTimestamp() },
           { merge: true }
         );
     }
@@ -999,170 +781,149 @@ app.post("/webhook", async (req, res) => {
 // 4. REGISTER LANDOWNER BANK DETAILS
 // =====================================================
 
-app.post(
-  "/api/register-landowner-bank",
-  authenticate,
-  async (req, res) => {
-    try {
-      const uid = req.user.uid;
-      const {
-        accountHolderName,
-        accountNumber,
-        confirmAccountNumber,
-        ifscCode,
-        panNumber,
-      } = req.body;
+app.post("/api/register-landowner-bank", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const {
+      accountHolderName,
+      accountNumber,
+      confirmAccountNumber,
+      ifscCode,
+      panNumber,
+    } = req.body;
 
-      if (
-        !accountHolderName ||
-        !accountNumber ||
-        !ifscCode ||
-        !panNumber
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "All bank details are required",
-        });
-      }
-
-      if (
-        confirmAccountNumber &&
-        String(accountNumber).trim() !==
-          String(confirmAccountNumber).trim()
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Account numbers do not match",
-        });
-      }
-
-      await db
-        .collection("landowner_bank_details")
-        .doc(uid)
-        .set(
-          {
-            ownerId: uid,
-            accountHolderName: String(accountHolderName).trim(),
-            accountNumber: String(accountNumber).trim(),
-            ifscCode: String(ifscCode).trim().toUpperCase(),
-            panNumber: String(panNumber).trim().toUpperCase(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-
-      return res.status(200).json({
-        success: true,
-        message: "Bank details saved successfully",
-      });
-    } catch (error) {
-      console.error("Register landowner bank error:", error);
-      return res.status(500).json({
+    if (!accountHolderName || !accountNumber || !ifscCode || !panNumber) {
+      return res.status(400).json({
         success: false,
-        message: "Unable to save bank details",
+        message: "All bank details are required",
       });
     }
+
+    if (
+      confirmAccountNumber &&
+      String(accountNumber).trim() !== String(confirmAccountNumber).trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Account numbers do not match",
+      });
+    }
+
+    await db
+      .collection("landowner_bank_details")
+      .doc(uid)
+      .set(
+        {
+          ownerId: uid,
+          accountHolderName: String(accountHolderName).trim(),
+          accountNumber: String(accountNumber).trim(),
+          ifscCode: String(ifscCode).trim().toUpperCase(),
+          panNumber: String(panNumber).trim().toUpperCase(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+    return res.status(200).json({
+      success: true,
+      message: "Bank details saved successfully",
+    });
+  } catch (error) {
+    console.error("Register landowner bank error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to save bank details",
+    });
   }
-);
+});
 
 // =====================================================
 // 5. LANDOWNER: VIEW OWN WALLET
 // =====================================================
 
-app.get(
-  "/api/owner/wallet",
-  authenticate,
-  async (req, res) => {
-    try {
-      const ownerId = req.user.uid;
-      const walletSnap = await db.collection("wallets").doc(ownerId).get();
+app.get("/api/owner/wallet", authenticate, async (req, res) => {
+  try {
+    const ownerId = req.user.uid;
+    const walletSnap = await db.collection("wallets").doc(ownerId).get();
 
-      if (!walletSnap.exists) {
-        return res.status(200).json({
-          success: true,
-          ownerId,
-          balance: 0,
-          pendingAmount: 0,
-          totalEarned: 0,
-          paidAmount: 0,
-        });
-      }
-
-      const wallet = walletSnap.data() || {};
-      const pendingAmount = Number(
-        wallet.pendingAmount !== undefined
-          ? wallet.pendingAmount
-          : wallet.balance || 0
-      );
-
+    if (!walletSnap.exists) {
       return res.status(200).json({
         success: true,
         ownerId,
-        balance: pendingAmount,
-        pendingAmount,
-        totalEarned: Number(wallet.totalEarned || 0),
-        paidAmount: Number(wallet.paidAmount || 0),
-        lastPaidAt: wallet.lastPaidAt || null,
-      });
-    } catch (error) {
-      console.error("Owner wallet error:", error);
-      return res.status(500).json({
-        success: false,
-        message: "Unable to fetch wallet",
+        balance: 0,
+        pendingAmount: 0,
+        totalEarned: 0,
+        paidAmount: 0,
       });
     }
+
+    const wallet = walletSnap.data() || {};
+    const pendingAmount = Number(
+      wallet.pendingAmount !== undefined
+        ? wallet.pendingAmount
+        : wallet.balance || 0
+    );
+
+    return res.status(200).json({
+      success: true,
+      ownerId,
+      balance: pendingAmount,
+      pendingAmount,
+      totalEarned: Number(wallet.totalEarned || 0),
+      paidAmount: Number(wallet.paidAmount || 0),
+      lastPaidAt: wallet.lastPaidAt || null,
+    });
+  } catch (error) {
+    console.error("Owner wallet error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch wallet",
+    });
   }
-);
+});
 
 // =====================================================
 // 6. LANDOWNER: VIEW PAYMENT HISTORY
 // =====================================================
 
-app.get(
-  "/api/owner/payment-history",
-  authenticate,
-  async (req, res) => {
-    try {
-      const ownerId = req.user.uid;
-      const historySnap = await db
-        .collection("owner_settlements")
-        .where("ownerId", "==", ownerId)
-        .orderBy("paidAt", "desc")
-        .limit(100)
-        .get();
+app.get("/api/owner/payment-history", authenticate, async (req, res) => {
+  try {
+    const ownerId = req.user.uid;
+    const historySnap = await db
+      .collection("owner_settlements")
+      .where("ownerId", "==", ownerId)
+      .orderBy("paidAt", "desc")
+      .limit(100)
+      .get();
 
-      const history = historySnap.docs.map((doc) => {
-        const data = doc.data();
-        return {
-          settlementId: data.settlementId,
-          ownerId: data.ownerId,
-          amount: Number(data.amount || 0),
-          utrNumber: data.utrNumber || "",
-          method: data.method || "",
-          status: data.status || "",
-          paidAt: data.paidAt || null,
-          paidBy: data.paidBy || "",
-        };
-      });
+    const history = historySnap.docs.map((doc) => {
+      const data = doc.data();
+      return {
+        settlementId: data.settlementId,
+        ownerId: data.ownerId,
+        amount: Number(data.amount || 0),
+        utrNumber: data.utrNumber || "",
+        method: data.method || "",
+        status: data.status || "",
+        paidAt: data.paidAt || null,
+        paidBy: data.paidBy || "",
+      };
+    });
 
-      return res.status(200).json({
-        success: true,
-        count: history.length,
-        history,
-      });
-    } catch (error) {
-      console.error("Owner payment history error:", error);
-      return res.status(500).json({
-        success: false,
-        message: "Unable to fetch payment history",
-      });
-    }
+    return res.status(200).json({
+      success: true,
+      count: history.length,
+      history,
+    });
+  } catch (error) {
+    console.error("Owner payment history error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch payment history",
+    });
   }
-);
+});
 
-// =====================================================
-// START SERVER
-// =====================================================
 // =====================================================
 // ADMIN AUTH (Render Env: ADMIN_UID & ADMIN_PIN)
 // =====================================================
@@ -1236,7 +997,81 @@ app.post("/api/admin/verify", requireAdmin, (req, res) => {
     uid: req.admin.uid,
   });
 });
+// =====================================================
+// ADMIN DASHBOARD STATS
+// =====================================================
 
+app.get("/api/admin/dashboard-stats", requireAdmin, async (req, res) => {
+  try {
+    const [
+      usersSnap,
+      parkingSnap,
+      bookingsSnap,
+      transactionsSnap,
+      complaintsSnap,
+      walletsSnap,
+    ] = await Promise.all([
+      db.collection("users").count().get(),
+      db.collection("parking_locations").count().get(),
+      db.collection("bookings").count().get(),
+      db.collection("transactions").get(),
+      db.collection("complaints").count().get(),
+      db.collection("wallets").get(),
+    ]);
+
+    let paymentCollection = 0;
+    let platformCommission = 0;
+    let gatewayFees = 0;
+
+    transactionsSnap.docs.forEach((doc) => {
+      const data = doc.data() || {};
+
+      if (data.status === "completed") {
+        paymentCollection += Number(data.totalPaid || 0);
+        platformCommission += Number(data.platformFee || 0);
+        gatewayFees += Number(data.gatewayFee || 0);
+      }
+    });
+
+    let ownerPending = 0;
+    let ownerPaid = 0;
+
+    walletsSnap.docs.forEach((doc) => {
+      const data = doc.data() || {};
+
+      ownerPending += Number(
+        data.pendingAmount !== undefined
+          ? data.pendingAmount
+          : data.balance || 0
+      );
+
+      ownerPaid += Number(data.paidAmount || 0);
+    });
+
+    return res.status(200).json({
+      success: true,
+      stats: {
+        totalUsers: usersSnap.data().count,
+        totalParking: parkingSnap.data().count,
+        totalBookings: bookingsSnap.data().count,
+        totalTransactions: transactionsSnap.size,
+        paymentCollection: Number(paymentCollection.toFixed(2)),
+        platformCommission: Number(platformCommission.toFixed(2)),
+        gatewayFees: Number(gatewayFees.toFixed(2)),
+        ownerPending: Number(ownerPending.toFixed(2)),
+        ownerPaid: Number(ownerPaid.toFixed(2)),
+        totalComplaints: complaintsSnap.data().count,
+      },
+    });
+  } catch (error) {
+    console.error("Admin dashboard stats error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load dashboard statistics",
+    });
+  }
+});
 app.get("/api/admin/ledger", requireAdmin, async (req, res) => {
   try {
     const [walletsSnap, banksSnap] = await Promise.all([
@@ -1317,9 +1152,7 @@ app.post("/api/admin/settle", requireAdmin, async (req, res) => {
       }
 
       const newPending = Number((currentPending - settleAmount).toFixed(2));
-      const newPaid = Number(
-        (Number(wallet.paidAmount || 0) + settleAmount).toFixed(2)
-      );
+      const newPaid = Number((Number(wallet.paidAmount || 0) + settleAmount).toFixed(2));
 
       tx.set(
         walletRef,
@@ -1359,6 +1192,11 @@ app.post("/api/admin/settle", requireAdmin, async (req, res) => {
     });
   }
 });
+
+// =====================================================
+// START SERVER
+// =====================================================
+
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
