@@ -1072,6 +1072,183 @@ app.get("/api/admin/dashboard-stats", requireAdmin, async (req, res) => {
     });
   }
 });
+// =====================================================
+// ADMIN: LANDOWNER INFORMATION
+// =====================================================
+
+app.get("/api/admin/landowners", requireAdmin, async (req, res) => {
+  try {
+    const [landsSnap, parkingSnap] = await Promise.all([
+      db.collection("lands").get(),
+      db.collection("parking_locations").get(),
+    ]);
+
+    // Collect unique owner IDs from lands
+    const ownersMap = {};
+
+    landsSnap.docs.forEach((doc) => {
+      const land = doc.data() || {};
+      const ownerId = String(land.ownerId || "").trim();
+
+      if (!ownerId) return;
+
+      if (!ownersMap[ownerId]) {
+        ownersMap[ownerId] = {
+          ownerId,
+          lands: [],
+          parkingLocations: [],
+          totalSlots: 0,
+          occupiedSlots: 0,
+          availableSlots: 0,
+        };
+      }
+
+      ownersMap[ownerId].lands.push({
+        landId: doc.id,
+        name: land.name || "",
+        address: land.address || "",
+        capacity: Number(land.capacity || 0),
+        isAvailable: land.isAvailable === true,
+        ratePerHour: Number(land.ratePerHour || 0),
+        photoUrl: land.photoUrl || "",
+        createdAt: land.createdAt || null,
+      });
+    });
+
+    // Match parking locations with landowners
+    const parkingTasks = [];
+
+    parkingSnap.docs.forEach((doc) => {
+      const parking = doc.data() || {};
+      const ownerId = String(
+        parking.ownerId || parking.userId || parking.createdBy || ""
+      ).trim();
+
+      if (!ownerId || !ownersMap[ownerId]) return;
+
+      parkingTasks.push(
+        (async () => {
+          const slotsSnap = await doc.ref.collection("slots").get();
+
+          let occupied = 0;
+          let available = 0;
+
+          const slots = slotsSnap.docs.map((slotDoc) => {
+            const slot = slotDoc.data() || {};
+            const isBooked = slot.isBooked === true;
+
+            if (isBooked) {
+              occupied++;
+            } else {
+              available++;
+            }
+
+            return {
+              slotId: slotDoc.id,
+              slotName: slot.name || slot.slotName || slotDoc.id,
+              isBooked,
+              isPaymentPending: slot.isPaymentPending === true,
+            };
+          });
+
+          ownersMap[ownerId].parkingLocations.push({
+            locationId: doc.id,
+            name: parking.name || "",
+            address: parking.address || "",
+            totalSlots: slots.length,
+            occupiedSlots: occupied,
+            availableSlots: available,
+            slots,
+          });
+
+          ownersMap[ownerId].totalSlots += slots.length;
+          ownersMap[ownerId].occupiedSlots += occupied;
+          ownersMap[ownerId].availableSlots += available;
+        })()
+      );
+    });
+
+    await Promise.all(parkingTasks);
+
+    // Fetch user profile and bank information
+    const ownerTasks = Object.values(ownersMap).map(async (owner) => {
+      const [userSnap, bankSnap] = await Promise.all([
+        db.collection("users").doc(owner.ownerId).get(),
+        db.collection("landowner_bank_details").doc(owner.ownerId).get(),
+      ]);
+
+      const user = userSnap.exists ? userSnap.data() || {} : {};
+      const bank = bankSnap.exists ? bankSnap.data() || {} : {};
+
+      let authUser = {};
+
+      try {
+        const record = await auth.getUser(owner.ownerId);
+        authUser = {
+          email: record.email || "",
+          phoneNumber: record.phoneNumber || "",
+          displayName: record.displayName || "",
+        };
+      } catch (error) {
+        console.log("Auth user lookup skipped:", owner.ownerId);
+      }
+
+      const landCapacity = owner.lands.reduce(
+        (sum, land) => sum + land.capacity,
+        0
+      );
+
+      return {
+        ownerId: owner.ownerId,
+        name:
+          user.name ||
+          user.fullName ||
+          user.displayName ||
+          authUser.displayName ||
+          "",
+        email: user.email || authUser.email || "",
+        phone:
+          user.phone ||
+          user.phoneNumber ||
+          authUser.phoneNumber ||
+          "",
+        totalLands: owner.lands.length,
+        totalCapacity: landCapacity,
+        totalParkingLocations: owner.parkingLocations.length,
+        totalSlots: owner.totalSlots,
+        occupiedSlots: owner.occupiedSlots,
+        availableSlots: owner.availableSlots,
+        lands: owner.lands,
+        parkingLocations: owner.parkingLocations,
+        bank: {
+          accountHolderName: bank.accountHolderName || "",
+          accountNumber: bank.accountNumber
+            ? "******" + String(bank.accountNumber).slice(-4)
+            : "",
+          ifscCode: bank.ifscCode || "",
+          panNumber: bank.panNumber
+            ? "******" + String(bank.panNumber).slice(-4)
+            : "",
+        },
+      };
+    });
+
+    const landowners = await Promise.all(ownerTasks);
+
+    return res.status(200).json({
+      success: true,
+      count: landowners.length,
+      landowners,
+    });
+  } catch (error) {
+    console.error("Admin landowners error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load landowner information",
+    });
+  }
+});
 app.get("/api/admin/ledger", requireAdmin, async (req, res) => {
   try {
     const [walletsSnap, banksSnap] = await Promise.all([
