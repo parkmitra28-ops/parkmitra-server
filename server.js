@@ -2,7 +2,11 @@ const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
 const Razorpay = require("razorpay");
-
+const {
+  getFirestore,
+  FieldValue,
+  FieldPath,
+} = require("firebase-admin/firestore");
 const {
   initializeApp,
   cert,
@@ -1369,7 +1373,291 @@ app.post("/api/admin/settle", requireAdmin, async (req, res) => {
     });
   }
 });
+// =====================================================
+// LANDOWNER INDEX SYNC
+// =====================================================
 
+app.post("/api/landowner/sync-index", authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+
+    const [landsSnap, userSnap] = await Promise.all([
+      db.collection("lands").where("ownerId", "==", uid).get(),
+      db.collection("users").doc(uid).get(),
+    ]);
+
+    const user = userSnap.exists ? userSnap.data() || {} : {};
+
+    let totalCapacity = 0;
+
+    landsSnap.docs.forEach((doc) => {
+      totalCapacity += Number(doc.data().capacity || 0);
+    });
+
+    let authUser = {};
+    try {
+      const record = await auth.getUser(uid);
+      authUser = {
+        displayName: record.displayName || "",
+        email: record.email || "",
+      };
+    } catch (_) {}
+
+    const name = String(
+      user.name ||
+      user.fullName ||
+      user.displayName ||
+      authUser.displayName ||
+      ""
+    ).trim();
+
+    const normalizedName = name.toLowerCase();
+
+    await db.collection("landowner_index").doc(uid).set({
+      ownerId: uid,
+      name,
+      normalizedName,
+      email: user.email || authUser.email || "",
+      totalLands: landsSnap.size,
+      totalCapacity,
+      updatedAt: FieldValue.serverTimestamp(),
+    }, { merge: true });
+
+    return res.status(200).json({
+      success: true,
+      message: "Landowner index updated",
+    });
+  } catch (error) {
+    console.error("Landowner index sync error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to update landowner index",
+    });
+  }
+});
+
+// =====================================================
+// ADMIN: LANDOWNER SEARCH WITH PAGINATION
+// =====================================================
+
+app.get("/api/admin/landowners/search", requireAdmin, async (req, res) => {
+  try {
+    const search = String(req.query.q || "").trim();
+    const type = String(req.query.type || "name").trim();
+    const cursorValue = String(req.query.cursorValue || "");
+    const cursorId = String(req.query.cursorId || "");
+
+    if (!search) {
+      return res.status(200).json({
+        success: true,
+        landowners: [],
+        hasMore: false,
+      });
+    }
+
+    if (type !== "name" && type !== "uid") {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid search type",
+      });
+    }
+
+    const field = type === "uid" ? "ownerId" : "normalizedName";
+    const searchValue = type === "uid"
+      ? search
+      : search.toLowerCase();
+
+    let query = db.collection("landowner_index")
+      .orderBy(field)
+      .orderBy(FieldPath.documentId())
+      .startAt(searchValue)
+      .endAt(searchValue + "\uf8ff");
+
+    if (cursorValue && cursorId) {
+      query = query.startAfter(cursorValue, cursorId);
+    }
+
+    const snap = await query.limit(21).get();
+    const hasMore = snap.docs.length > 20;
+    const docs = snap.docs.slice(0, 20);
+
+    const landowners = docs.map((doc) => {
+      const data = doc.data() || {};
+      return {
+        ownerId: data.ownerId || doc.id,
+        name: data.name || "",
+        email: data.email || "",
+        totalLands: Number(data.totalLands || 0),
+        totalCapacity: Number(data.totalCapacity || 0),
+      };
+    });
+
+    const lastDoc = docs.length ? docs[docs.length - 1] : null;
+    const lastData = lastDoc ? lastDoc.data() : {};
+
+    return res.status(200).json({
+      success: true,
+      landowners,
+      hasMore,
+      nextCursor: lastDoc ? {
+        cursorValue: lastData[field] || "",
+        cursorId: lastDoc.id,
+      } : null,
+    });
+  } catch (error) {
+    console.error("Landowner search error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to search landowners",
+    });
+  }
+});
+// =====================================================
+// ADMIN: LANDOWNER DETAILS (ONE OWNER ONLY)
+// =====================================================
+
+app.get("/api/admin/landowners/:ownerId", requireAdmin, async (req, res) => {
+  try {
+    const ownerId = String(req.params.ownerId || "").trim();
+
+    if (!ownerId) {
+      return res.status(400).json({
+        success: false,
+        message: "Owner ID is required",
+      });
+    }
+
+    const [landsSnap, parkingOwnerSnap, parkingUserSnap, parkingCreatedSnap,
+      userSnap, bankSnap] = await Promise.all([
+      db.collection("lands").where("ownerId", "==", ownerId).get(),
+      db.collection("parking_locations").where("ownerId", "==", ownerId).get(),
+      db.collection("parking_locations").where("userId", "==", ownerId).get(),
+      db.collection("parking_locations").where("createdBy", "==", ownerId).get(),
+      db.collection("users").doc(ownerId).get(),
+      db.collection("landowner_bank_details").doc(ownerId).get(),
+    ]);
+
+    const parkingMap = new Map();
+
+    [
+      ...parkingOwnerSnap.docs,
+      ...parkingUserSnap.docs,
+      ...parkingCreatedSnap.docs,
+    ].forEach((doc) => parkingMap.set(doc.id, doc));
+
+    const parkingLocations = [];
+    let totalSlots = 0;
+    let occupiedSlots = 0;
+    let availableSlots = 0;
+
+    for (const doc of parkingMap.values()) {
+      const parking = doc.data() || {};
+      const slotsSnap = await doc.ref.collection("slots").get();
+
+      let occupied = 0;
+      let available = 0;
+
+      const slots = slotsSnap.docs.map((slotDoc) => {
+        const slot = slotDoc.data() || {};
+        const isBooked = slot.isBooked === true;
+
+        if (isBooked) occupied++;
+        else available++;
+
+        return {
+          slotId: slotDoc.id,
+          slotName: slot.name || slot.slotName || slotDoc.id,
+          isBooked,
+          isPaymentPending: slot.isPaymentPending === true,
+        };
+      });
+
+      totalSlots += slots.length;
+      occupiedSlots += occupied;
+      availableSlots += available;
+
+      parkingLocations.push({
+        locationId: doc.id,
+        name: parking.name || "",
+        address: parking.address || "",
+        totalSlots: slots.length,
+        occupiedSlots: occupied,
+        availableSlots: available,
+        slots,
+      });
+    }
+
+    const lands = landsSnap.docs.map((doc) => {
+      const land = doc.data() || {};
+
+      return {
+        landId: doc.id,
+        name: land.name || "",
+        address: land.address || "",
+        capacity: Number(land.capacity || 0),
+        isAvailable: land.isAvailable === true,
+        ratePerHour: Number(land.ratePerHour || 0),
+        photoUrl: land.photoUrl || "",
+        createdAt: land.createdAt || null,
+      };
+    });
+
+    const user = userSnap.exists ? userSnap.data() || {} : {};
+    const bank = bankSnap.exists ? bankSnap.data() || {} : {};
+
+    let authUser = {};
+    try {
+      const record = await auth.getUser(ownerId);
+      authUser = {
+        email: record.email || "",
+        phoneNumber: record.phoneNumber || "",
+        displayName: record.displayName || "",
+      };
+    } catch (_) {}
+
+    const landCapacity = lands.reduce(
+      (sum, land) => sum + land.capacity,
+      0
+    );
+
+    return res.status(200).json({
+      success: true,
+      owner: {
+        ownerId,
+        name: user.name || user.fullName || user.displayName ||
+          authUser.displayName || "",
+        email: user.email || authUser.email || "",
+        phone: user.phone || user.phoneNumber ||
+          authUser.phoneNumber || "",
+        totalLands: lands.length,
+        totalCapacity: landCapacity,
+        totalParkingLocations: parkingLocations.length,
+        totalSlots,
+        occupiedSlots,
+        availableSlots,
+        lands,
+        parkingLocations,
+        bank: {
+          accountHolderName: bank.accountHolderName || "",
+          accountNumber: bank.accountNumber
+            ? "******" + String(bank.accountNumber).slice(-4)
+            : "",
+          ifscCode: bank.ifscCode || "",
+          panNumber: bank.panNumber
+            ? "******" + String(bank.panNumber).slice(-4)
+            : "",
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Admin landowner details error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load landowner details",
+    });
+  }
+});
 // =====================================================
 // START SERVER
 // =====================================================
