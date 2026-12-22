@@ -1163,7 +1163,202 @@ app.get(
 // =====================================================
 // START SERVER
 // =====================================================
+// =====================================================
+// ADMIN AUTH (Render Env: ADMIN_UID & ADMIN_PIN)
+// =====================================================
 
+const ADMIN_UID = (process.env.ADMIN_UID || "").trim();
+const ADMIN_PIN = (process.env.ADMIN_PIN || "").trim();
+
+function safeEqualText(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function requireAdmin(req, res, next) {
+  try {
+    if (!ADMIN_UID || !ADMIN_PIN) {
+      return res.status(503).json({
+        success: false,
+        message: "ADMIN_UID or ADMIN_PIN is not configured on server",
+      });
+    }
+
+    const header = req.headers.authorization || "";
+    if (!header.startsWith("Bearer ")) {
+      return res.status(401).json({
+        success: false,
+        message: "Admin login token required",
+      });
+    }
+
+    const token = header.substring(7).trim();
+    const decoded = await auth.verifyIdToken(token);
+
+    if (decoded.uid !== ADMIN_UID) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: not an admin account",
+      });
+    }
+
+    const pin = String(req.headers["x-admin-pin"] || "").trim();
+    if (!safeEqualText(pin, ADMIN_PIN)) {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid admin PIN",
+      });
+    }
+
+    req.admin = decoded;
+    next();
+  } catch (error) {
+    console.error("requireAdmin failed:", error.code || error.message);
+    return res.status(401).json({
+      success: false,
+      message: "Admin authentication failed",
+    });
+  }
+}
+
+// =====================================================
+// ADMIN ENDPOINTS
+// =====================================================
+
+app.post("/api/admin/verify", requireAdmin, (req, res) => {
+  return res.status(200).json({
+    success: true,
+    message: "Admin verified",
+    uid: req.admin.uid,
+  });
+});
+
+app.get("/api/admin/ledger", requireAdmin, async (req, res) => {
+  try {
+    const [walletsSnap, banksSnap] = await Promise.all([
+      db.collection("wallets").get(),
+      db.collection("landowner_bank_details").get(),
+    ]);
+
+    const banksByOwner = {};
+    banksSnap.docs.forEach((doc) => {
+      banksByOwner[doc.id] = doc.data() || {};
+    });
+
+    const rows = walletsSnap.docs.map((doc) => {
+      const w = doc.data() || {};
+      const ownerId = w.ownerId || doc.id;
+      const bank = banksByOwner[ownerId] || {};
+      const pendingAmount = Number(
+        w.pendingAmount !== undefined ? w.pendingAmount : w.balance || 0
+      );
+
+      return {
+        ownerId,
+        balance: pendingAmount,
+        pendingAmount,
+        totalEarned: Number(w.totalEarned || 0),
+        paidAmount: Number(w.paidAmount || 0),
+        lastPaidAt: w.lastPaidAt || null,
+        bank: {
+          accountHolderName: bank.accountHolderName || "",
+          accountNumber: bank.accountNumber || "",
+          ifscCode: bank.ifscCode || "",
+          panNumber: bank.panNumber || "",
+        },
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      count: rows.length,
+      ledger: rows,
+    });
+  } catch (error) {
+    console.error("Admin ledger error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load admin ledger",
+    });
+  }
+});
+
+app.post("/api/admin/settle", requireAdmin, async (req, res) => {
+  try {
+    const { ownerId, amount, utrNumber, method = "IMPS/NEFT" } = req.body;
+    const settleAmount = Number(amount);
+
+    if (!ownerId || !Number.isFinite(settleAmount) || settleAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid ownerId and amount are required",
+      });
+    }
+
+    const walletRef = db.collection("wallets").doc(ownerId);
+    const settlementRef = db.collection("owner_settlements").doc();
+
+    await db.runTransaction(async (tx) => {
+      const walletSnap = await tx.get(walletRef);
+      const wallet = walletSnap.exists ? walletSnap.data() || {} : {};
+
+      const currentPending = Number(
+        wallet.pendingAmount !== undefined
+          ? wallet.pendingAmount
+          : wallet.balance || 0
+      );
+
+      if (settleAmount > currentPending) {
+        throw new Error("Settlement amount exceeds pending balance");
+      }
+
+      const newPending = Number((currentPending - settleAmount).toFixed(2));
+      const newPaid = Number(
+        (Number(wallet.paidAmount || 0) + settleAmount).toFixed(2)
+      );
+
+      tx.set(
+        walletRef,
+        {
+          ownerId,
+          balance: newPending,
+          pendingAmount: newPending,
+          paidAmount: newPaid,
+          lastPaidAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      tx.set(settlementRef, {
+        settlementId: settlementRef.id,
+        ownerId,
+        amount: settleAmount,
+        utrNumber: String(utrNumber || "").trim(),
+        method: String(method).trim(),
+        status: "paid",
+        paidBy: req.admin.uid,
+        paidAt: FieldValue.serverTimestamp(),
+      });
+    });
+
+    return res.status(200).json({
+      success: true,
+      settlementId: settlementRef.id,
+      message: "Settlement recorded successfully",
+    });
+  } catch (error) {
+    console.error("Admin settle error:", error);
+    return res.status(400).json({
+      success: false,
+      message: error.message || "Unable to record settlement",
+    });
+  }
+});
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
