@@ -102,78 +102,6 @@ async function authenticate(req, res, next) {
 }
 
 // =====================================================
-// ADMIN AUTHENTICATION (Role-based / Custom Claim check)
-// =====================================================
-
-async function authenticateAdmin(req, res, next) {
-  try {
-    const adminUid = process.env.ADMIN_UID;
-
-    // Check if Custom Claim 'admin:true' or if UID matches environment ADMIN_UID
-    const isAdminClaim = req.user.customClaims?.admin === true;
-    const isMatchingUid = adminUid && req.user.uid === adminUid;
-
-    if (!isAdminClaim && !isMatchingUid) {
-      return res.status(403).json({
-        success: false,
-        message: "Admin access denied",
-      });
-    }
-
-    next();
-  } catch (error) {
-    console.error("Admin authentication error:", error);
-
-    return res.status(403).json({
-      success: false,
-      message: "Admin access denied",
-    });
-  }
-}
-const adminPinAttempts = new Map();
-
-app.post("/api/verify-admin-pin", authenticate, authenticateAdmin, (req, res) => {
-  const configuredPin = process.env.ADMIN_PIN;
-  const submittedPin = String(req.body?.pin || "");
-  const uid = req.user.uid;
-
-  if (!configuredPin) {
-    return res.status(500).json({
-      success: false,
-      message: "Admin PIN not configured on server",
-    });
-  }
-
-  const record = adminPinAttempts.get(uid) || { count: 0, lockedUntil: 0 };
-  if (Date.now() < record.lockedUntil) {
-    return res.status(429).json({
-      success: false,
-      message: "Too many attempts. Try again later.",
-    });
-  }
-
-  const a = Buffer.from(submittedPin);
-  const b = Buffer.from(String(configuredPin));
-  const isMatch = a.length === b.length && crypto.timingSafeEqual(a, b);
-
-  if (!isMatch) {
-    record.count += 1;
-    if (record.count >= 5) {
-      record.lockedUntil = Date.now() + 15 * 60 * 1000;
-      record.count = 0;
-    }
-    adminPinAttempts.set(uid, record);
-
-    return res.status(401).json({
-      success: false,
-      message: "Invalid admin PIN",
-    });
-  }
-
-  adminPinAttempts.delete(uid);
-  return res.json({ success: true, verified: true });
-});
-// =====================================================
 // HELPER: SAFE SIGNATURE COMPARISON
 // =====================================================
 
@@ -363,7 +291,6 @@ async function processCompletedOrder(
 
     const order = orderSnap.data();
 
-    // Idempotency check: if already completed, exit safely
     if (order.status === "completed") {
       return order.paymentId || paymentIdOverride;
     }
@@ -422,13 +349,10 @@ async function processCompletedOrder(
     }
 
     const location = locationSnap.data() || {};
-    const slot = slotSnap.data() || {};
-
     const currentAvailableSlots = Number(
       location.availableSlots || 0
     );
 
-    // Points deduction
     const pointsUsed = Number(order.pointsUsed || 0);
 
     if (pointsUsed > 0) {
@@ -445,7 +369,6 @@ async function processCompletedOrder(
       });
     }
 
-    // Owner wallet credit
     creditOwnerWallet(
       tx,
       ownerRef,
@@ -454,7 +377,6 @@ async function processCompletedOrder(
       order.basePaise
     );
 
-    // First booking
     if (!order.isExit) {
       tx.update(slotRef, {
         isBooked: true,
@@ -484,7 +406,6 @@ async function processCompletedOrder(
         ),
       });
     } else {
-      // OVERSTAY / EXIT PAYMENT
       tx.update(slotRef, {
         isBooked: false,
         isPaymentPending: false,
@@ -502,7 +423,6 @@ async function processCompletedOrder(
       });
     }
 
-    // Payout record: wallet credited, not actually paid
     tx.set(payoutRef, {
       ownerId: order.ownerId,
       customerId: order.customerId,
@@ -516,7 +436,6 @@ async function processCompletedOrder(
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    // Transaction record - Fixed 'gatewayFee' key casing
     tx.set(transactionRef, {
       paymentId,
       orderId,
@@ -536,7 +455,6 @@ async function processCompletedOrder(
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    // Platform fee record
     tx.set(feeRef, {
       paymentId,
       orderId,
@@ -548,7 +466,6 @@ async function processCompletedOrder(
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    // Complete order
     tx.update(orderRef, {
       status: "completed",
       paymentId,
@@ -558,6 +475,7 @@ async function processCompletedOrder(
     return paymentId;
   });
 }
+
 // =====================================================
 // SERVER HEALTH CHECK
 // =====================================================
@@ -1017,20 +935,16 @@ app.post(
 );
 
 // =====================================================
-// 3. RAZORPAY WEBHOOK (सुरुवात)
+// 3. RAZORPAY WEBHOOK
 // =====================================================
 
 app.post("/webhook", async (req, res) => {
   try {
-    const signature =
-      req.headers["x-razorpay-signature"];
+    const signature = req.headers["x-razorpay-signature"];
 
     if (!RAZORPAY_WEBHOOK_SECRET) {
       console.error("Razorpay webhook secret missing");
-
-      return res.status(503).send(
-        "Webhook secret is not configured"
-      );
+      return res.status(503).send("Webhook secret is not configured");
     }
 
     const expected = crypto
@@ -1039,40 +953,25 @@ app.post("/webhook", async (req, res) => {
       .digest("hex");
 
     if (!safeCompareSignature(expected, signature)) {
-      return res.status(400).send(
-        "Invalid webhook signature"
-      );
+      return res.status(400).send("Invalid webhook signature");
     }
 
     const eventType = req.body?.event;
-
-    const paymentEntity =
-      req.body?.payload?.payment?.entity;
-
-    const orderEntity =
-      req.body?.payload?.order?.entity;
-
-    const orderId =
-      paymentEntity?.order_id || orderEntity?.id;
-
+    const paymentEntity = req.body?.payload?.payment?.entity;
+    const orderEntity = req.body?.payload?.order?.entity;
+    const orderId = paymentEntity?.order_id || orderEntity?.id;
     const paymentId = paymentEntity?.id;
+
     if (
       eventType === "payment.captured" ||
       eventType === "order.paid"
     ) {
       if (!orderId) {
-        return res.status(400).send(
-          "Order ID missing in webhook"
-        );
+        return res.status(400).send("Order ID missing in webhook");
       }
 
-      if (
-        paymentEntity &&
-        paymentEntity.status !== "captured"
-      ) {
-        return res.status(400).send(
-          "Payment is not captured"
-        );
+      if (paymentEntity && paymentEntity.status !== "captured") {
+        return res.status(400).send("Payment is not captured");
       }
 
       await processCompletedOrder(orderId, paymentId);
@@ -1089,12 +988,9 @@ app.post("/webhook", async (req, res) => {
         );
     }
 
-    return res.status(200).json({
-      received: true,
-    });
+    return res.status(200).json({ received: true });
   } catch (error) {
     console.error("Razorpay webhook error:", error);
-
     return res.status(500).send("Webhook processing failed");
   }
 });
@@ -1109,7 +1005,6 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.user.uid;
-
       const {
         accountHolderName,
         accountNumber,
@@ -1162,7 +1057,6 @@ app.post(
       });
     } catch (error) {
       console.error("Register landowner bank error:", error);
-
       return res.status(500).json({
         success: false,
         message: "Unable to save bank details",
@@ -1172,185 +1066,7 @@ app.post(
 );
 
 // =====================================================
-// 5. ADMIN: MARK LANDOWNER PAYMENT AS PAID
-// =====================================================
-
-app.post(
-  "/api/admin/mark-owner-paid",
-  authenticate,
-  authenticateAdmin,
-  async (req, res) => {
-    try {
-      const {
-        ownerId,
-        amount,
-        utrNumber,
-        method = "NEFT",
-      } = req.body;
-
-      const numericAmount = Number(amount);
-
-      const cleanUtr = String(utrNumber || "")
-        .trim()
-        .toUpperCase();
-
-      const cleanMethod = String(method || "NEFT")
-        .trim()
-        .toUpperCase();
-
-      if (
-        !ownerId ||
-        !cleanUtr ||
-        !Number.isFinite(numericAmount) ||
-        numericAmount <= 0
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "ownerId, valid amount and UTR number are required",
-        });
-      }
-
-      const amountPaise = Math.round(numericAmount * 100);
-
-      if (amountPaise <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid payment amount",
-        });
-      }
-
-      const utrHash = crypto
-        .createHash("sha256")
-        .update(cleanUtr)
-        .digest("hex");
-
-      const settlementId = crypto
-        .createHash("sha256")
-        .update(`${ownerId}_${cleanUtr}`)
-        .digest("hex");
-
-      const walletRef = db.collection("wallets").doc(ownerId);
-      const settlementRef = db
-        .collection("owner_settlements")
-        .doc(settlementId);
-
-      const utrRegistryRef = db
-        .collection("utr_registry")
-        .doc(utrHash);
-
-      const result = await db.runTransaction(async (tx) => {
-        const [walletSnap, settlementSnap, utrSnap] =
-          await Promise.all([
-            tx.get(walletRef),
-            tx.get(settlementRef),
-            tx.get(utrRegistryRef),
-          ]);
-
-        if (settlementSnap.exists || utrSnap.exists) {
-          return {
-            errorCode: 409,
-            message: "This UTR number has already been used",
-          };
-        }
-
-        if (!walletSnap.exists) {
-          return {
-            errorCode: 404,
-            message: "Landowner wallet not found",
-          };
-        }
-
-        const wallet = walletSnap.data() || {};
-
-        const pendingAmount = Number(
-          wallet.pendingAmount !== undefined
-            ? wallet.pendingAmount
-            : wallet.balance || 0
-        );
-
-        const paidAmount = Number(wallet.paidAmount || 0);
-
-        const pendingPaise = Math.round(pendingAmount * 100);
-        const paidPaise = Math.round(paidAmount * 100);
-
-        if (amountPaise > pendingPaise) {
-          return {
-            errorCode: 400,
-            message:
-              "Payment amount cannot exceed pending amount",
-            pendingAmount: pendingPaise / 100,
-          };
-        }
-
-        const remainingPaise = pendingPaise - amountPaise;
-        const updatedPaidPaise = paidPaise + amountPaise;
-
-        const remainingAmount = remainingPaise / 100;
-        const updatedPaidAmount = updatedPaidPaise / 100;
-
-        tx.update(walletRef, {
-          balance: remainingAmount,
-          pendingAmount: remainingAmount,
-          paidAmount: updatedPaidAmount,
-          lastPaidAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.create(settlementRef, {
-          settlementId,
-          ownerId,
-          amount: amountPaise / 100,
-          utrNumber: cleanUtr,
-          method: cleanMethod,
-          status: "paid",
-          paidBy: req.user.uid,
-          paidAt: FieldValue.serverTimestamp(),
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        tx.create(utrRegistryRef, {
-          utrHash,
-          settlementId,
-          ownerId,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-
-        return {
-          remainingAmount,
-          paidAmount: updatedPaidAmount,
-        };
-      });
-
-      if (result.errorCode) {
-        return res.status(result.errorCode).json({
-          success: false,
-          message: result.message,
-          pendingAmount: result.pendingAmount,
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-        message:
-          "Landowner payment marked as paid successfully",
-        settlementId,
-        remainingAmount: result.remainingAmount,
-        paidAmount: result.paidAmount,
-      });
-    } catch (error) {
-      console.error("Mark owner paid error:", error);
-
-      return res.status(500).json({
-        success: false,
-        message: "Unable to mark owner payment as paid",
-      });
-    }
-  }
-);
-
-// =====================================================
-// 6. LANDOWNER: VIEW OWN WALLET
+// 5. LANDOWNER: VIEW OWN WALLET
 // =====================================================
 
 app.get(
@@ -1359,11 +1075,7 @@ app.get(
   async (req, res) => {
     try {
       const ownerId = req.user.uid;
-
-      const walletSnap = await db
-        .collection("wallets")
-        .doc(ownerId)
-        .get();
+      const walletSnap = await db.collection("wallets").doc(ownerId).get();
 
       if (!walletSnap.exists) {
         return res.status(200).json({
@@ -1377,7 +1089,6 @@ app.get(
       }
 
       const wallet = walletSnap.data() || {};
-
       const pendingAmount = Number(
         wallet.pendingAmount !== undefined
           ? wallet.pendingAmount
@@ -1395,7 +1106,6 @@ app.get(
       });
     } catch (error) {
       console.error("Owner wallet error:", error);
-
       return res.status(500).json({
         success: false,
         message: "Unable to fetch wallet",
@@ -1405,7 +1115,7 @@ app.get(
 );
 
 // =====================================================
-// 7. LANDOWNER: VIEW PAYMENT HISTORY
+// 6. LANDOWNER: VIEW PAYMENT HISTORY
 // =====================================================
 
 app.get(
@@ -1414,7 +1124,6 @@ app.get(
   async (req, res) => {
     try {
       const ownerId = req.user.uid;
-
       const historySnap = await db
         .collection("owner_settlements")
         .where("ownerId", "==", ownerId)
@@ -1424,7 +1133,6 @@ app.get(
 
       const history = historySnap.docs.map((doc) => {
         const data = doc.data();
-
         return {
           settlementId: data.settlementId,
           ownerId: data.ownerId,
@@ -1444,63 +1152,9 @@ app.get(
       });
     } catch (error) {
       console.error("Owner payment history error:", error);
-
       return res.status(500).json({
         success: false,
         message: "Unable to fetch payment history",
-      });
-    }
-  }
-);
-
-// =====================================================
-// 8. ADMIN: VIEW ALL PENDING LANDOWNER PAYMENTS
-// =====================================================
-
-app.get(
-  "/api/admin/pending-owner-payments",
-  authenticate,
-  authenticateAdmin,
-  async (req, res) => {
-    try {
-      const walletSnap = await db.collection("wallets").get();
-
-      const payments = walletSnap.docs
-        .map((doc) => {
-          const data = doc.data() || {};
-
-          const pendingAmount = Number(
-            data.pendingAmount !== undefined
-              ? data.pendingAmount
-              : data.balance || 0
-          );
-
-          return {
-            ownerId: doc.id,
-            pendingAmount,
-            totalEarned: Number(data.totalEarned || 0),
-            paidAmount: Number(data.paidAmount || 0),
-          };
-        })
-        .filter((item) => item.pendingAmount > 0);
-
-      const totalPending = payments.reduce(
-        (sum, item) => sum + item.pendingAmount,
-        0
-      );
-
-      return res.status(200).json({
-        success: true,
-        count: payments.length,
-        totalPending,
-        payments,
-      });
-    } catch (error) {
-      console.error("Admin pending payments error:", error);
-
-      return res.status(500).json({
-        success: false,
-        message: "Unable to fetch pending payments",
       });
     }
   }
