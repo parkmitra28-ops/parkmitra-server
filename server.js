@@ -1656,7 +1656,158 @@ app.get("/api/admin/landowners/:ownerId", requireAdmin, async (req, res) => {
 // =====================================================
 // START SERVER
 // =====================================================
+// =====================================================
+// ADMIN: BOOKINGS & EXITS
+// =====================================================
 
+app.get("/api/admin/bookings", requireAdmin, async (req, res) => {
+  try {
+    const page = Math.max(1, Number(req.query.page || 1));
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 25)));
+    const search = String(req.query.search || "").trim().toLowerCase();
+
+    const [bookingsSnap, txSnap] = await Promise.all([
+      db.collection("bookings").orderBy("createdAt", "desc").limit(200).get(),
+      db.collection("transactions").orderBy("createdAt", "desc").limit(200).get(),
+    ]);
+
+    const items = [];
+
+    bookingsSnap.docs.forEach((doc) => {
+      const d = doc.data() || {};
+      items.push({
+        id: doc.id,
+        bookingId: d.bookingId || doc.id,
+        userName: d.userName || d.customerName || "",
+        userEmail: d.userEmail || "",
+        userPhone: d.userPhone || d.phone || "",
+        vehicleNumber: d.vehicleNumber || d.vehicle || "",
+        slotNumber: d.slotNumber || d.slotId || "",
+        status: d.status || (d.isExited ? "exited" : "active"),
+        paymentStatus: d.paymentStatus || "paid",
+        amount: Number(d.amount || d.totalPaid || 0),
+        isExited: d.isExited === true,
+        entryTime: d.entryTime || d.bookedAt || d.createdAt || null,
+        exitTime: d.exitTime || null,
+        duration: d.duration || d.bookedHours || "",
+      });
+    });
+
+    if (items.length === 0) {
+      txSnap.docs.forEach((doc) => {
+        const d = doc.data() || {};
+        items.push({
+          id: doc.id,
+          bookingId: d.orderId || doc.id,
+          userName: d.customerId || "Customer",
+          userEmail: "",
+          userPhone: "",
+          vehicleNumber: d.vehicleNumber || "",
+          slotNumber: d.slotId || "",
+          status: d.type === "exit" ? "exited" : (d.status || "completed"),
+          paymentStatus: d.status || "completed",
+          amount: Number(d.totalPaid || 0),
+          isExited: d.type === "exit",
+          entryTime: d.createdAt || null,
+          exitTime: d.type === "exit" ? d.createdAt : null,
+          duration: "",
+        });
+      });
+    }
+
+    const filtered = search
+      ? items.filter((row) =>
+          JSON.stringify(row).toLowerCase().includes(search)
+        )
+      : items;
+
+    const totalCount = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    const start = (page - 1) * limit;
+    const paged = filtered.slice(start, start + limit);
+
+    return res.status(200).json({
+      success: true,
+      bookings: paged,
+      totalCount,
+      totalPages,
+      hasMore: page < totalPages,
+      pagination: {
+        page,
+        limit,
+        total: totalCount,
+        totalPages,
+        hasMore: page < totalPages,
+      },
+    });
+  } catch (error) {
+    console.error("Admin bookings error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load bookings",
+    });
+  }
+});
+
+// =====================================================
+// ADMIN: PAYMENT INFORMATION
+// =====================================================
+
+app.get("/api/admin/payments", requireAdmin, async (req, res) => {
+  try {
+    const statusFilter = String(req.query.status || "").trim().toLowerCase();
+    const search = String(req.query.search || "").trim().toLowerCase();
+
+    const txSnap = await db
+      .collection("transactions")
+      .orderBy("createdAt", "desc")
+      .limit(200)
+      .get();
+
+    let payments = txSnap.docs.map((doc) => {
+      const d = doc.data() || {};
+      return {
+        order_id: d.orderId || doc.id,
+        payment_id: d.paymentId || doc.id,
+        amount: Number(d.totalPaid || 0),
+        base_fee: Number(d.baseAmount || 0),
+        platform_fee: Number(d.platformFee || 0),
+        gateway_fee: Number(d.gatewayFee || 0),
+        status: d.status || "paid",
+        payout_status: d.type === "exit" ? "exit_credited" : "wallet_credited",
+        method: "Razorpay",
+        customer_name: d.customerId || "Guest",
+        customer_phone: "",
+        created_at: d.createdAt || null,
+      };
+    });
+
+    if (statusFilter && statusFilter !== "all") {
+      payments = payments.filter((p) => {
+        const st = String(p.status || "").toLowerCase();
+        if (statusFilter === "paid") return st === "completed" || st === "paid";
+        return st === statusFilter;
+      });
+    }
+
+    if (search) {
+      payments = payments.filter((p) =>
+        JSON.stringify(p).toLowerCase().includes(search)
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      payments,
+    });
+  } catch (error) {
+    console.error("Admin payments error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load payments",
+    });
+  }
+});
 app.listen(PORT, () => {
   console.log(`Park Mitra server running on port ${PORT}`);
 });
