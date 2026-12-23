@@ -15,11 +15,6 @@ const {
 
 const { getAuth } = require("firebase-admin/auth");
 
-const {
-  getFirestore,
-  FieldValue,
-} = require("firebase-admin/firestore");
-
 const app = express();
 const PORT = process.env.PORT || 3000;
 
